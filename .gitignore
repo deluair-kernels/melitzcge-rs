@@ -1,0 +1,13 @@
+/target/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*.tmp
+benchmarks/bench_c
+benchmarks/*.o
+.prompt.txt
+.run.log
+.runner.sh
+.status

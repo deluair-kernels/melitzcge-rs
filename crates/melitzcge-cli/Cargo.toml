@@ -1,0 +1,15 @@
+[package]
+name = "melitzcge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI frontend for melitzcge-core: static/dynamic Melitz CGE, MCP solver, GTAP HAR/SL4 I/O, and benchmarks."
+
+[[bin]]
+name = "melitzcge"
+path = "src/main.rs"
+
+[dependencies]
+melitzcge-core = { path = "../melitzcge-core" }

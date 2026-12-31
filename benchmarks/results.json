@@ -1,0 +1,131 @@
+{
+  "benchmark_suite": "melitzcge-rs",
+  "timestamp_utc": "2026-12-31T00:52:20Z",
+  "host": {
+    "os": "macOS-27.3.1-arm64-arm-64bit",
+    "arch": "arm64",
+    "cpu": "Apple M5 Max",
+    "cores": 18,
+    "ram_gb": 36.0,
+    "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "python": "3.11.16",
+    "numpy": "2.4.2",
+    "scipy": "1.17.1"
+  },
+  "parity_checks": {
+    "kojima_josephy_4d_mcp": {
+      "max_abs_err": 1.5517440871521738e-15,
+      "rust_residual_inf": 4.574e-13,
+      "scipy_residual_inf": 1.7763568394002505e-15,
+      "status": "PASS"
+    },
+    "bhr_2x2_melitz_static": {
+      "ev_max_abs_err": 2.637445817299522e-11,
+      "wage_max_abs_err": 3.7347902548390266e-13,
+      "rust_global_ev": 7.59968574285,
+      "scipy_global_ev": 7.59968574283684,
+      "status": "PASS"
+    },
+    "bhr_2x2_armington_static": {
+      "ev_max_abs_err": 7.993605777301127e-13,
+      "rust_global_ev": 5.17678308599,
+      "scipy_global_ev": 5.176783085989143,
+      "melitz_over_armington_ev_ratio": 1.468,
+      "status": "PASS"
+    },
+    "gtap_3x3_melitz_cbam": {
+      "ev_max_abs_err": 5.130118552187923e-12,
+      "wage_max_abs_err": 3.8902214782865485e-13,
+      "rust_global_ev": -3.63776117534,
+      "scipy_global_ev": -3.6377611753370047,
+      "status": "PASS"
+    }
+  },
+  "rust_release": {
+    "kojima_josephy_4d_mcp_us": {
+      "median": 2.25,
+      "min": 2.041,
+      "iters": 1000,
+      "residual_inf": 4.574e-13
+    },
+    "nonlinear_mcp_64d_ms": {
+      "median": 0.119,
+      "min": 0.1185,
+      "iters": 25,
+      "residual_inf": 2.22e-16
+    },
+    "bhr_2x2_melitz_static_ms": {
+      "median": 0.2054,
+      "min": 0.2008,
+      "iters": 25,
+      "global_ev": 7.59968574,
+      "walras_residual": 1.421e-13
+    },
+    "gtap_3x3_melitz_cbam_ms": {
+      "median": 0.7927,
+      "min": 0.7608,
+      "iters": 25,
+      "walras_residual": 8.527e-14
+    },
+    "gdyn_3x3_10period_ms": {
+      "median": 18.639,
+      "min": 18.502,
+      "iters": 8,
+      "cum_discounted_ev": -60.970483
+    },
+    "gtap_6x5_melitz_static_ms": {
+      "median": 5.2454,
+      "min": 5.1849,
+      "iters": 8,
+      "n_vars": 90,
+      "walras_residual": -1.137e-13
+    }
+  },
+  "c_clang_o3": {
+    "kojima_josephy_4d_mcp_us": {
+      "median": 1.0,
+      "min": 0.9999,
+      "iters": 1000,
+      "residual_inf": 8.882e-16
+    },
+    "nonlinear_mcp_64d_ms": {
+      "median": 0.101,
+      "min": 0.1,
+      "iters": 25,
+      "residual_inf": 2.22e-16
+    }
+  },
+  "python_numpy_scipy": {
+    "kojima_josephy_4d_mcp_us": {
+      "median": 83.167,
+      "min": 79.792,
+      "iters": 100,
+      "residual_inf": 1.7763568394002505e-15
+    },
+    "nonlinear_mcp_64d_ms": {
+      "median": 0.3803,
+      "min": 0.3678,
+      "iters": 15,
+      "residual_inf": 1.1431742693940698e-11
+    },
+    "bhr_2x2_melitz_static_ms": {
+      "median": 2.7424,
+      "min": 2.6875,
+      "iters": 10
+    },
+    "gtap_3x3_melitz_cbam_ms": {
+      "median": 9.3474,
+      "min": 9.2404,
+      "iters": 10
+    }
+  },
+  "speedups": {
+    "kojima_josephy_4d_vs_python_scipy": 37.0,
+    "kojima_josephy_4d_rust_over_c_ratio": 2.25,
+    "nonlinear_mcp_64d_vs_python_scipy": 3.2,
+    "nonlinear_mcp_64d_rust_over_c_ratio": 1.18,
+    "bhr_2x2_melitz_vs_python_scipy": 13.4,
+    "gtap_3x3_melitz_cbam_vs_python_scipy": 11.8
+  }
+}
