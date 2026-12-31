@@ -1,116 +1,95 @@
 # melitzcge-rs
 
-Pure-Rust, zero-dependency, dynamic recursive and **Melitz (2003) / Balistreri-Hillberry-Rutherford (2011) / GTAP-HET** heterogeneous-firm Computable General Equilibrium (CGE) engine with an open-source **semismooth Fischer-Burmeister Newton-Krylov MCP solver** (GAMS/PATH replacement), **GDyn-style recursive capital dynamics**, **exact Huff-Hertel + Melitz Equivalent Variation (EV) welfare decomposition**, and **native GTAP `.har` / `.sl4` binary I/O**.
+A Rust library and CLI for trade counterfactuals. A single equilibrium can combine heterogeneous firms, Armington sourcing, CET export supply, intermediate inputs, tariff revenue, carbon border charges, import quotas and real wage floors. A recursive simulation carries investment, capital ownership and expected returns between periods.
 
-- **Zero external dependencies** in `melitzcge-core` (pure Rust `std`), `#![forbid(unsafe_code)]`, and zero `.unwrap()`/`.expect()` in library code.
-- **Strict IEEE-754 `f64`** arithmetic with Neumaier compensated summation and deterministic Xoshiro256++ PRNG streams.
-- **Exact Walras' Law closure** (`|walras_residual| < 1e-12`) across Armington/CET, Melitz heterogeneous firms, bilateral tariffs, CBAM carbon border adjustments, binding import quotas, minimum real wage floors, and GDyn international equity flows.
+## An ICIO counterfactual
 
-## Why `melitzcge-rs`?
+The [supplied 2020 extract](data/MANIFEST.md) contains six regions, six sectors and 216 origin–destination–sector flows. Every baseline tariff power is one. Multiplying those tariffs by zero leaves the economy unchanged. The example instead adds **five percentage points to every cross-region tariff**. It leaves domestic transactions untaxed.
 
-Static Armington CGE models understate trade-policy welfare effects by 30–70% by omitting endogenous firm entry/exit, Pareto productivity selection, Dixit-Stiglitz love-of-variety gains, and capital accumulation. Commercial suites such as GEMPACK (RunGTAP/RunDyn) and GAMS/MPSGE+PATH lock policy teams into proprietary DSLs and binary formats. `melitzcge-rs` delivers the core mathematical machinery as a fast, auditable, MIT-licensed Rust library and CLI.
+| Account | Trillion USD |
+| --- | ---: |
+| Gross output | 166.488552 |
+| Intermediate use | 84.438948 |
+| Final demand | 82.049604 |
+| Labor payments | 44.897512 |
+| Capital payments | 37.152092 |
+| Cross-region sales | 13.792822 |
 
-On the included `BHR-2x2` benchmark (identical Social Accounting Matrix, full tariff elimination), **Melitz global Equivalent Variation (`7.600`) is `1.468x` larger than static Armington (`5.177`)**—confirming a 31.9% static Armington understatement directly from first principles.
+Gross output includes intermediate use. Cross-region sales are a subset of sales and should not be added to output. The source groups are retained as supplied. The original OECD release and aggregation concordance could not be confirmed.
 
-## Core Capabilities
+| Region | Simulated EV, billion baseline USD |
+| --- | ---: |
+| USA | +26.986 |
+| CHN | -41.662 |
+| EUR | -34.400 |
+| IND | -0.606 |
+| EAP | -30.702 |
+| ROW | +34.174 |
+| **Total** | **-46.210** |
 
-| Module | Economic & Numerical Engine |
-| :--- | :--- |
-| `mcp.rs` | Semismooth Fischer-Burmeister Newton-Krylov MCP solver (`MCP(F, l, u)`) with Clarke B-subdifferential Jacobians, doubly-bounded Billups-Ferris reformulation, Levenberg-Marquardt damping, dense equilibrated LU + iterative refinement, and sparse CSR right-preconditioned GMRES(m). |
-| `melitz.rs` | Exact Melitz (2003) / BHR (2011) / GTAP-HET heterogeneous-firm monopolistic competition: Pareto productivity distribution $G(\varphi)=1-(b_r/\varphi)^k$ ($k > \sigma - 1$), bilateral Zero-Cutoff-Profit ($\varphi^*_{r,d}$), MCP Free-Entry complementarity ($c_r f^e_r - \mathbb{E}[\pi_r] \ge 0 \perp M_r \ge 0$), Dixit-Stiglitz variety price index, and exact zero-profit resource exhaustion. |
-| `trade.rs` | Calibrated-share Armington nested-CES trade blocks (smooth Cobb-Douglas limit $\sigma \to 1$) and Constant Elasticity of Transformation (CET) export supply blocks satisfying exact Euler/Hotelling identities. |
-| `model.rs` | Multi-region, multi-sector general equilibrium engine mixing Armington+CET and Melitz sectors, bilateral tariffs, EU-style CBAM border adjustments ($\max(0, p^{\text{CO2}}_d - p^{\text{CO2}}_r) \cdot e^{\text{CO2}}_{r,s}$), binding import quotas ($\bar{q} - q \ge 0 \perp \mu \ge 0$), and regional minimum real wage floors ($w_r - \underline{w}_r \text{CPI}_r \ge 0 \perp u_r \ge 0$). |
-| `dynamic.rs` | GDyn-style recursive dynamics: capital accumulation $K_{t+1} = (1-\delta)K_t + I_t$, adaptive expected RoR with `RORFLEX` dampening, Global Trust investment allocation, and international equity/foreign capital accounting ($\sum_r \text{NFI}_{r,t} \equiv 0$). |
-| `welfare.rs` | Exact Hicksian Equivalent Variation $\text{EV}_r = \text{CPI}^0_r (U^1_r - U^0_r)$ with homotopy path-integral Huff-Hertel + Melitz decomposition into Allocative Efficiency, Terms of Trade, Endowment/Capital, Love-of-Variety, Productivity Selection, and Savings/NFI reconciliation. |
-| `io.rs` | Native GEMPACK Fortran sequential binary `.har` (Header Array: `1C`, `RE`, `2R`, `2I`) and `.sl4` solution archive readers/writers, SAM JSON exporter, and deterministic calibrated benchmark constructors (`gtap3x3`, `bhr-melitz`, `bhr-armington`, `build_balanced_sam`). |
+EV measures the change in real household consumption at initial prices. The simulation gives gains for USA and ROW and losses for the other four regions. The total is a sum of regional money measures before rounding. These results depend on the following assumptions.
 
-## Verified Same-Host Benchmarks & Numerical Parity
+* The extract combines consumption and investment. The CLI assigns 25% of each final-demand cell to investment by default. Regional savings equal income less consumption. Regional investment shares allocate the global savings pool, allowing initial investment and savings to differ.
+* HMF and LMF use Melitz competition with substitution elasticity 3.8 and Pareto shape 4.582. The calibration assumes 80% domestic participation and export participation of `0.15 + 0.45 sqrt(flow / largest origin flow)` within each sector. These assumptions identify fixed costs and iceberg factors conditional on the model. The SAM alone cannot identify them.
+* Other sectors use domestic/import and partner elasticities of 2 and 4. Value-added and consumption elasticities are 0.8 and 0.85. Emissions intensities are unavailable in the extract, so the CLI rejects carbon charges on this dataset.
+* The recursive example uses annual depreciation of 5%, labor growth of 1%, productivity growth of 1.5%, initial foreign ownership of 10% and a 3% discount rate. Capital payments proxy for the initial stock at a unit rental price. These are illustrative settings.
 
-All numbers below are freshly measured on the same host (**Apple M5 Max, 18 cores, 36 GB RAM, macOS arm64**, `rustc 1.98.1`, `Apple clang 21.0.0 -O3 -march=native`, `Python 3.11.16`, `NumPy 2.4.2`, `SciPy 1.17.1`) and archived verbatim in [`benchmarks/results.json`](benchmarks/results.json).
+## Run locally
 
-### 1. Performance (Median Wall-Clock Time)
+Use Rust edition 2024 with Cargo. The default `files` feature enables CSV and JSON. Build the solver with the standard library alone using `cargo build -p melitzcge-core --no-default-features`.
 
-| Benchmark Workload | `melitzcge-rs` (Rust release) | C99 (`clang -O3`) | Python / NumPy / SciPy | Speedup vs Python/SciPy | Rust / C99 Ratio |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Kojima-Josephy 4D Nonlinear MCP** (analytical Jac) | **2.25 µs** | 1.00 µs | 83.17 µs | **37.0x** | 2.25x |
-| **64D Nonlinear MCP** (FD Jacobian) | **0.119 ms** | 0.101 ms | 0.380 ms | **3.2x** | 1.18x |
-| **BHR 2x2 Melitz Static CGE** (tariff elimination) | **0.205 ms** | — | 2.742 ms | **13.4x** | — |
-| **GTAP-HET 3x3 Mixed (Armington+CET+Melitz) + CBAM** | **0.793 ms** | — | 9.347 ms | **11.8x** | — |
-| **GDyn 3x3 10-Period Dynamic** (20 CGE solves: BAU + CF) | **18.64 ms** | — | — | — | — |
-| **Scalable 6x5 Mixed Melitz CGE** (90 nonlinear vars) | **5.25 ms** | — | — | — | — |
-
-### 2. Cross-Engine Numerical Parity (Rust vs Independent Python/SciPy via GTAP `.har`)
-
-In `benchmarks/bench_parity.py`, Rust exports each calibrated SAM as a genuine binary GTAP `.har` file; Python independently decodes the Fortran unformatted records, recalibrates every parameter from scratch, solves via `scipy.optimize.root`, and compares against `melitzcge`:
-
-| Parity Test | Max Abs Error (EV / Solution) | Max Abs Error (Wages) | Walras Residual (Rust) | Status |
-| :--- | ---: | ---: | ---: | :--- |
-| Kojima-Josephy 4D MCP | `1.55e-15` | — | — | **PASS** |
-| BHR 2x2 Melitz Static CGE | `2.64e-11` | `3.73e-13` | `1.42e-13` | **PASS** |
-| BHR 2x2 Armington Static CGE | `7.99e-13` | — | `0.00e0` | **PASS** |
-| GTAP-HET 3x3 Mixed + EU CBAM | `5.13e-12` | `3.89e-13` | `8.53e-14` | **PASS** |
-
-## Quickstart
-
-```bash
-# Build release binary and run full test suite
-cargo test --release
+```sh
 cargo build --release
-
-# 1. Static GTAP-HET 3x3 (Armington+CET + Melitz) tariff elimination + Huff-Hertel EV decomposition
-./target/release/melitzcge solve-static --preset gtap3x3 --tariff-scale 0.0
-
-# 2. Static Melitz + EU CBAM ($80/tCO2) + binding quota + SL4 solution archive export
-./target/release/melitzcge solve-static --preset gtap3x3 --tariff-scale 0.5 --cbam-eu 80 --sl4-out out.sl4
-
-# 3. Compare Melitz vs Static Armington on identical BHR 2x2 SAM
-./target/release/melitzcge solve-static --preset bhr-melitz --tariff-scale 0.0
-./target/release/melitzcge solve-static --preset bhr-armington --tariff-scale 0.0
-
-# 4. GDyn 10-period recursive dynamic BAU vs counterfactual
-./target/release/melitzcge solve-dynamic --preset gtap3x3 --periods 10 --tariff-scale 0.0
-
-# 5. Native GTAP HAR binary export & inspection
-./target/release/melitzcge har-export --preset gtap3x3 --out gtap3x3.har
-./target/release/melitzcge har-inspect --path gtap3x3.har
-
-# 6. Run full local verification suite (fmt, clippy, tests, CLI smoke, Python/SciPy parity, C bench, leak scan)
-bash scripts/verify.sh
+bin=target/release/melitzcge
+"$bin" solve-static --icio data --import-tariff 0.05 --json
+"$bin" solve-static --icio data --quota 0.012 --wage-floor 1.01 --json
+"$bin" solve-dynamic --icio data --periods 5 --import-tariff 0.05 --json
+"$bin" sam-export --icio data --investment-share 0.25 > /tmp/sam.json
+"$bin" solve-static --sam /tmp/sam.json --import-tariff 0.05 --json
+"$bin" har-export --icio data --out /tmp/icio.har
+"$bin" har-inspect --path /tmp/icio.har
 ```
 
-## Library Usage
+The quota applies to the first sector from the first to the second region (USA to CHN, AGR here). The wage floor applies in the first region. In the recursive example period zero is the baseline and the policy starts in period one. For other links, phased policies or foreign rent sharing, use `PolicyShock` and `DynamicConfig`. The CLI scales existing tariffs by `--tariff-scale` (default zero) before adding `--import-tariff`. Use scale one to retain existing tariffs in a custom SAM.
 
-```rust
-use melitzcge_core::{
-    CalibratedModel, McpConfig, PolicyShock, decompose_welfare, preset_gtap_3x3, solve_equilibrium,
-};
+`SamDataset::from_icio_dir` reads the three named tables using keys. Region and sector order follow their first appearance in the factors table. Missing amounts, NaNs, duplicates, incomplete grids and accounting violations fail calibration. Use the exported JSON as a schema for different sector structures, elasticities or investment bundles. Arrays are row-major. Intermediate use is indexed by region, input and using sector. Trade is indexed by sector, origin and destination.
 
-fn main() -> melitzcge_core::Result<()> {
-    let model = CalibratedModel::from_sam(preset_gtap_3x3()?)?;
-    let cfg = McpConfig::default();
+## Same-host measurements
 
-    let base_shock = PolicyShock::baseline(&model);
-    let base_sol = solve_equilibrium(&model, &base_shock, &cfg, None)?;
+[Raw measurements and checksums](benchmarks/results.json) from an Apple M5 Max, 18 cores, 36 GiB, macOS arm64. Rust 1.98.1 used release optimization, fat LTO, one codegen unit and native CPU targeting. Apple Clang 21.0.0 used C99 with `-O3 -mcpu=native -pthread`. References were Python 3.12.14 with NumPy 2.6.0 and SciPy 1.18.1, and R 4.6.2.
 
-    let mut cf_shock = base_shock.clone();
-    cf_shock.tariffs.fill(0.0);
-    cf_shock.carbon_price[1] = 80.0; // EU CBAM $80/tCO2
+Each row reports the median of nine in-process measurements after a warm-up. Relative time is the engine's median divided by Rust's. Error is the maximum absolute difference across all compared outputs. The checksum is their arithmetic mean. Process launch, file I/O, compilation and calibration are outside kernel timing.
 
-    let cf_sol = solve_equilibrium(&model, &cf_shock, &cfg, Some(&base_sol))?;
-    let decomp = decompose_welfare(&model, &base_shock, &cf_shock, &base_sol, &cf_sol, 8, &cfg)?;
+| Workload | Engine | Median ms | Relative time | Max error | Checksum difference |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Capacity | Rust | 1.275625 | 1.0000× | 0.000e+00 | 0.000e+00 |
+| Capacity | Clang C99 | 1.270000 | 0.9956× | 0.000e+00 | 0.000e+00 |
+| Capacity | NumPy | 7.180291 | 5.6288× | 2.487e-14 | 0.000e+00 |
+| Capacity | R | 99.000000 | 77.6090× | 2.487e-14 | 0.000e+00 |
+| Equilibrium | Rust | 4.099500 | 1.0000× | 0.000e+00 | 0.000e+00 |
+| Equilibrium | SciPy | 78.573250 | 19.1665× | 6.581e-13 | 2.220e-15 |
 
-    println!("Global EV = {:.4}, Walras residual = {:.3e}", decomp.global_total_ev, cf_sol.walras_residual);
-    Ok(())
-}
+**Capacity** uses the bilateral supply shares to allocate each destination's intermediate and final purchases by origin. For each ordered pair of 36 activities, one capacity falls by 5%, 10%, 15% or 20% and one final-demand component rises by 10%. Other ceilings are twice baseline output. This gives 5,184 scenarios and 186,624 output cells from one observed year. Each engine runs 32 projected Gauss-Seidel sweeps from zero on `x = min(cap, Ax + f)`, with the diagonal divided out. The harness also checks the fixed-point residual. C and Rust use 12 workers and blocks of 24 scenarios, including worker startup. NumPy and R vectorize over scenarios. Clang was slightly faster than Rust. Rust's speedup over NumPy fell below 10×.
+
+**Equilibrium** times one nonlinear counterfactual solve on the calibrated SAM. SciPy solves the interior equations with `optimize.root`. The comparison covers all 102 unknowns, six CPIs and six regional EVs. Baseline and welfare path solves are excluded from kernel timing. The C and R comparisons cover the capacity problem only. No proprietary solver was timed.
+
+```sh
+# Local gate. Requires Clang, Python 3.11+ with NumPy and SciPy, and optionally Rscript.
+./scripts/verify.sh
+
+# Regenerate the receipt with Rscript on PATH to include R.
+export RUSTFLAGS="-C target-cpu=native" OPENBLAS_NUM_THREADS=12 VECLIB_MAXIMUM_THREADS=12
+cargo build --locked --release --bin melitzcge --example icio
+python3 benchmarks/bench_parity.py
 ```
 
-## Honest Scope, Trade-offs & Current Limits
+The local gate reruns parity at an absolute tolerance of `1e-10` and checks the archived table independently of timing noise. Regenerating the receipt requires refreshing the measured rows above. The built-in presets and CLI `bench` command remain synthetic regression examples.
 
-1. **Full GTAP 11 scale (`160 × 65`):** The core solver supports sparse CSR right-preconditioned GMRES(m) for large Jacobians (`n > 256`), while current Jacobian assembly inside `solve_equilibrium` uses finite differences over the full variable vector (`O(N)` evaluations). Scaling from `10×10` to full `160×65` GTAP 11 interactively will benefit from adding sparse graph-colored analytical/AD Jacobian assembly and ILU(0) preconditioning (straightforward next milestone).
-2. **HAR multi-record chunking:** `io.rs` implements standard GEMPACK Fortran unformatted sequential records (`1C`, `RE`, `2R`, `2I`) cleanly for self-contained arrays. Legacy GEMPACK `.har` archives split across multiple 7-dimension continuation records (`ST` sparse headers / compressed headers) are not yet decoded.
-3. **Final demand system:** Household demand currently uses calibrated CES (including Cobb-Douglas limit $\sigma \to 1$) rather than GTAP's non-homothetic CDE (Constant Difference of Elasticities) system; adding CDE is modular inside `model.rs` and `welfare.rs`.
-4. **Single-threaded core:** `melitzcge-core` intentionally has zero external dependencies (`std` only) and runs single-threaded for deterministic bit-for-bit reproducibility; parallel Monte Carlo sensitivity sweeps can spawn `std::thread` workers over independent `PolicyShock` draws.
+## Methods and limits
 
-## License
+* The MCP solver uses a semismooth Fischer-Burmeister reformulation. Newton steps use dense pivoted LU or restarted CSR GMRES with diagonal right preconditioning. A singular LU falls back to column-pivoted Householder QR. The equilibrium Jacobian still uses dense finite differences before sparse conversion. Full global GTAP scale has not been demonstrated.
+* The recursive closure uses `K_next = (1 − depreciation) K + real investment`. Expected returns adjust toward realized rental returns with a capital-growth penalty. Foreign claims share a pooled portfolio, with income based on lagged rents. This is a simplified GDyn-style closure.
+* The [Huff–Hertel approach](https://www.gtap.agecon.purdue.edu/resources/res_display.asp?RecordID=308) motivates the welfare channels. This implementation uses the exact discrete product rule on solved steps. It separates distortion volumes, FOB price changes, factor and technology effects, destination variety, origin selection, substitution, and savings and transfers. The CLI reports the discrepancy against endpoint EV. Finite-step substitution enters the Melitz price differences, so individual components depend on the path and step count. The model uses homothetic CES demand. It does not estimate a regression or sampling uncertainty.
+* GEMPACK version 1 support covers little-endian 1C, 2I, 2R, and full or sparse RE/RL arrays. `har-export` writes single-precision tables, folding trailing axes into columns. Use JSON for full precision and model parameters. `sl4-read --path FILE` extracts cumulative solution vectors in set order. It omits subtotal solutions. The older `--sl4-out` writes a project-specific f64 archive for `Sl4Archive`. It cannot produce a RunGTAP solution file. See the [ledger](docs/CODEBASE_LEDGER.md) for interoperability checks.
 
-MIT — see [`LICENSE`](LICENSE).
+[MIT license](LICENSE)

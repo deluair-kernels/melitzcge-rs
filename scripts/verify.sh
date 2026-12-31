@@ -1,87 +1,59 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
-
-echo "==> [1/8] Zero-hosted-CI guard"
-if [ -d ".github/workflows" ]; then
-    if grep -rnE "ubuntu-latest|macos-latest|windows-latest" .github/workflows >/dev/null 2>&1; then
-        echo "FAIL: billable GitHub-hosted runner found in .github/workflows"
-        exit 1
-    fi
-fi
-echo "PASS: zero billable hosted CI workflows"
-
-echo "==> [2/8] Zero-dependency, #![forbid(unsafe_code)], and zero unwrap/expect guard"
-if ! grep -q '^#!\[forbid(unsafe_code)\]' crates/melitzcge-core/src/lib.rs; then
-    echo "FAIL: missing #![forbid(unsafe_code)] in melitzcge-core"
+echo "Checking repository hygiene"
+junk='(^|/)(\.status|\.prompt\.txt|\.runner\.sh|\.events\.jsonl|\.last\.md|[^/]*\.(log|DONE|dta)|target/.*|__pycache__/.*)$'
+if git ls-files | grep -E "$junk|^\.github/workflows/.*\.ya?ml$"; then
+    echo "Tracked runner files or hosted CI configuration" >&2
     exit 1
 fi
-CORE_DEPS="$(awk '/^\[dependencies\]/{flag=1;next}/^\[/{flag=0}flag && NF && !/^#/' crates/melitzcge-core/Cargo.toml)"
-if [ -n "$CORE_DEPS" ]; then
-    echo "FAIL: melitzcge-core must have empty [dependencies], found: $CORE_DEPS"
+for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+    [[ ! -f "$file" ]] || exit 1
+done
+for file in .status .prompt.txt .runner.sh .run.log .events.jsonl .last.md example.DONE target/x __pycache__/x x.log tmp.dta; do
+    git check-ignore -q "$file"
+done
+git diff --check
+git diff --cached --check
+if git ls-files -z | xargs -0 wc -c | awk '$2!="total" && $1>3000000 {print;found=1} END {exit !found}'; then
+    echo "Tracked file exceeds 3 MB" >&2
     exit 1
 fi
-if grep -rnE '\.(unwrap|expect)\(' crates/melitzcge-core/src/ >/dev/null 2>&1; then
-    echo "FAIL: .unwrap() or .expect() found in melitzcge-core library source"
-    grep -rnE '\.(unwrap|expect)\(' crates/melitzcge-core/src/
-    exit 1
-fi
-echo "PASS: core crate has 0 external deps, #![forbid(unsafe_code)], and 0 unwrap/expect"
 
-echo "==> [3/8] Formatting check (cargo fmt --check)"
+echo "Checking safe Rust and dependency-free core without optional file readers"
+grep -q '^#!\[forbid(unsafe_code)\]' crates/melitzcge-core/src/lib.rs
+if grep -rnE '\.(unwrap|expect)\(' crates/melitzcge-core/src/; then exit 1; fi
+[[ "$(cargo tree --locked -p melitzcge-core --no-default-features --edges normal | wc -l)" -eq 1 ]]
 cargo fmt --check
-echo "PASS: rustfmt clean"
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo check --locked -p melitzcge-core --no-default-features
+export RUSTFLAGS="-C target-cpu=native"
+export OPENBLAS_NUM_THREADS=12 VECLIB_MAXIMUM_THREADS=12
+cargo test --locked --workspace --release
+cargo build --locked --release --bin melitzcge --example icio
 
-echo "==> [4/8] Static lint (cargo clippy --all-targets -- -D warnings)"
-cargo clippy --all-targets -- -D warnings
-echo "PASS: clippy clean"
+echo "Checking CLI and archive paths"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cli=target/release/melitzcge
+"$cli" mcp-demo --json >/dev/null
+"$cli" solve-static --preset gtap3x3 --tariff-scale 0.5 --cbam-eu 80 --sl4-out "$tmp/model.sl4" --json >/dev/null
+"$cli" har-inspect --path "$tmp/model.sl4" >/dev/null
+"$cli" solve-dynamic --icio data --periods 5 --import-tariff 0.05 --json >/dev/null
+"$cli" har-export --icio data --out "$tmp/data.har" >/dev/null
+"$cli" har-inspect --path "$tmp/data.har" >/dev/null
 
-echo "==> [5/8] Release build & full test suite (cargo test --release)"
-cargo test --release
-cargo build --release
-echo "PASS: all Rust tests passed"
-
-echo "==> [6/8] CLI end-to-end smoke checks (static, dynamic, MCP, HAR round-trip)"
-TMP_HAR="$(mktemp /tmp/melitzcge_verify_XXXXXX.har)"
-TMP_SL4="$(mktemp /tmp/melitzcge_verify_XXXXXX.sl4)"
-trap 'rm -f "$TMP_HAR" "$TMP_SL4" benchmarks/bench_c' EXIT
-
-./target/release/melitzcge mcp-demo --json >/dev/null
-./target/release/melitzcge solve-static --preset gtap3x3 --tariff-scale 0.5 --cbam-eu 80 --sl4-out "$TMP_SL4" --json >/dev/null
-./target/release/melitzcge solve-dynamic --preset gtap3x3 --periods 5 --tariff-scale 0.0 --json >/dev/null
-./target/release/melitzcge har-export --preset gtap3x3 --out "$TMP_HAR" >/dev/null
-./target/release/melitzcge har-inspect --path "$TMP_HAR" >/dev/null
-echo "PASS: CLI end-to-end checks passed"
-
-echo "==> [7/8] Python/SciPy numerical parity & symmetric C99 (-O3) benchmark"
-PY_BIN=""
-for cand in "${PYTHON_BIN:-}" ".venv/bin/python" "$(command -v python3 || true)" "$HOME"/*/.venv/bin/python; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-        if "$cand" -c "import numpy, scipy" >/dev/null 2>&1; then
-            PY_BIN="$cand"
-            break
-        fi
+echo "Checking empirical parity and benchmark receipt"
+for py in "${PYTHON_BIN:-}" /tmp/sota-venv/bin/python .venv/bin/python python3; do
+    if [[ -n "$py" ]] && "$py" -c "import numpy, scipy" 2>/dev/null; then
+        break
     fi
 done
+"$py" benchmarks/bench_parity.py --check-only
 
-if [ -n "$PY_BIN" ]; then
-    echo "Using Python with NumPy/SciPy: $PY_BIN"
-    "$PY_BIN" benchmarks/bench_parity.py --check-only >/dev/null
-    echo "PASS: live Python/SciPy parity and C/Rust benchmarks verified against benchmarks/results.json"
-else
-    echo "FAIL: no Python interpreter with numpy+scipy available to verify parity"
+echo "Checking for private paths and credentials"
+if grep -rnE '(/Users/[a-zA-Z0-9_-]+/|/home/[a-zA-Z0-9_-]+/|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' --exclude='*.pyc' Cargo.toml README.md LICENSE docs/ scripts/ crates/ benchmarks/ data/; then
     exit 1
 fi
-
-echo "==> [8/8] Secret and local-path leak scan"
-SCAN_FILES=(Cargo.toml README.md LICENSE docs/ scripts/ crates/ benchmarks/bench_c.c benchmarks/bench_parity.py benchmarks/results.json)
-if grep -rnE '(/Users/[a-zA-Z0-9_-]+/|/home/[a-zA-Z0-9_-]+/|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' "${SCAN_FILES[@]}" >/dev/null 2>&1; then
-    echo "FAIL: secret or personal filesystem path leak detected!"
-    grep -rnE '(/Users/[a-zA-Z0-9_-]+/|/home/[a-zA-Z0-9_-]+/|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' "${SCAN_FILES[@]}"
-    exit 1
-fi
-echo "PASS: zero secret or path leaks"
-
-echo "ALL VERIFICATION GATES PASSED (exit 0)"
+echo "All local gates passed"

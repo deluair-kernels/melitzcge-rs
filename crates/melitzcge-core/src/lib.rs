@@ -1,12 +1,16 @@
-//! `melitzcge-core`: Production-grade, zero-dependency, pure-Rust dynamic recursive and
+//! `melitzcge-core`: Pure Rust dynamic recursive and
 //! Melitz heterogeneous-firm Computable General Equilibrium (CGE) engine with semismooth
 //! Fischer-Burmeister Newton-Krylov MCP solver, GDyn capital dynamics, Huff-Hertel EV
-//! welfare decomposition, and native GTAP HAR/SL4 binary I/O.
+//! welfare decomposition, and native GEMPACK table I/O and cumulative SL4 reading.
 
 #![forbid(unsafe_code)]
 
+pub mod capacity;
 pub mod dynamic;
 pub mod error;
+#[cfg(feature = "files")]
+mod files;
+mod gempack;
 pub mod io;
 pub mod math;
 pub mod mcp;
@@ -20,9 +24,10 @@ pub use dynamic::{
     run_dynamic_counterfactual, run_dynamic_trajectory,
 };
 pub use error::{CgeError, Result};
+#[cfg(feature = "files")]
+pub use io::sam_to_json;
 pub use io::{
     HarData, HarFile, HarHeader, Sl4Archive, build_balanced_sam, preset_bhr_2x2, preset_gtap_3x3,
-    sam_to_json,
 };
 pub use math::{
     CsrMatrix, DeterministicRng, neumaier_dot, neumaier_sum, norm_inf, norm2, solve_dense_lu,

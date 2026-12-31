@@ -25,11 +25,11 @@ pub struct DynamicConfig {
     pub tfp_growth: Vec<f64>,
     /// GDyn `RORFLEX` elasticity of expected RoR to capital-stock growth deviation (`> 0`).
     pub rorflex: f64,
-    /// Adaptive expectations error-correction speed `lambda_err in (0, 1]`.
+    /// Adaptive expectations error-correction speed `lambda_err in [0, 1]`.
     pub ror_error_correction: f64,
     /// Sensitivity of global investment allocation shares to expected RoR differentials.
     pub inv_allocation_gamma: f64,
-    /// Initial share of each region's physical capital owned by the Global Trust (`R`, in `[0, 0.5)`).
+    /// Initial share of each region's physical capital owned by the Global Trust (`R`, in `[0, 1]`).
     pub initial_foreign_cap_share: Vec<f64>,
     /// Annual social discount rate for cumulative present-value EV.
     pub discount_rate: f64,
@@ -40,7 +40,7 @@ pub struct DynamicConfig {
 }
 
 impl DynamicConfig {
-    /// Default calibrated GDyn configuration for a given model and horizon `periods`.
+    /// Illustrative GDyn configuration for a given model and horizon `periods`.
     pub fn default_for(model: &CalibratedModel, periods: usize) -> Self {
         let nr = model.sam.n_regions();
         let ns = model.sam.n_sectors();
@@ -122,24 +122,50 @@ pub fn run_dynamic_trajectory(
         });
     }
 
+    if !dyn_cfg.discount_rate.is_finite()
+        || dyn_cfg.discount_rate <= -1.
+        || !dyn_cfg.rorflex.is_finite()
+        || dyn_cfg.rorflex < 0.
+        || !(0.0..=1.0).contains(&dyn_cfg.ror_error_correction)
+        || !dyn_cfg.inv_allocation_gamma.is_finite()
+        || dyn_cfg.inv_allocation_gamma < 0.
+        || dyn_cfg
+            .labor_growth
+            .iter()
+            .chain(&dyn_cfg.tfp_growth)
+            .any(|&g| !g.is_finite() || g <= -1.)
+        || dyn_cfg
+            .initial_foreign_cap_share
+            .iter()
+            .any(|f| !(0.0..=1.0).contains(f))
+    {
+        return Err(CgeError::InvalidParameter {
+            name: "dynamic",
+            reason: "invalid rate, growth or equity fraction".into(),
+        });
+    }
     let base_shock = PolicyShock::baseline(model);
+    if let Some(policy) = target_policy
+        && (policy.capital_endow != base_shock.capital_endow
+            || policy.investment_shares != base_shock.investment_shares)
+    {
+        return Err(CgeError::InvalidParameter {
+            name: "dynamic",
+            reason: "capital and investment shares are endogenous".into(),
+        });
+    }
     let mut capital = model.sam.capital_endow.clone();
     let mut labor = model.sam.labor_endow.clone();
     let mut tfp = vec![1.0_f64; nr * ns];
 
     // Initialize international equity ownership
     let mut k_for: Vec<f64> = (0..nr)
-        .map(|r| capital[r] * dyn_cfg.initial_foreign_cap_share[r].clamp(0.0, 0.5))
+        .map(|r| capital[r] * dyn_cfg.initial_foreign_cap_share[r])
         .collect();
     let mut k_dom: Vec<f64> = (0..nr).map(|r| capital[r] - k_for[r]).collect();
 
     // Initial Global Trust equity claims proportional to initial foreign-owned capital
-    let init_trust_total = neumaier_sum(&k_for);
-    let mut trust_value: Vec<f64> = if init_trust_total > 1e-12 {
-        k_for.clone()
-    } else {
-        model.base_inv_shares.iter().map(|&s| s * 100.0).collect()
-    };
+    let mut trust_value = k_for.clone();
     let mut trust_share = normalize_shares(&trust_value);
 
     // Base investment-to-capital ratios and initial RoR expectations
@@ -169,13 +195,17 @@ pub fn run_dynamic_trajectory(
         };
 
         let mut shock = match target_policy {
-            Some(tp) if lambda > 0.0 => base_shock.interpolate(tp, lambda),
+            Some(tp) if lambda > 0.0 => base_shock.interpolate_for_model(tp, lambda, model),
             _ => base_shock.clone(),
         };
 
         shock.capital_endow = capital.clone();
-        shock.labor_endow = labor.clone();
-        shock.tfp = tfp.clone();
+        for (i, l) in shock.labor_endow.iter_mut().enumerate() {
+            *l *= labor[i] / model.sam.labor_endow[i];
+        }
+        for (a, growth) in shock.tfp.iter_mut().zip(&tfp) {
+            *a *= growth;
+        }
         shock.investment_shares = inv_shares.clone();
 
         // Estimate period-t Net Foreign Income using previous period rental rates (1-lag GDyn recursive NFI)
@@ -194,7 +224,9 @@ pub fn run_dynamic_trajectory(
             let drift = neumaier_sum(&nfi);
             nfi[0] -= drift;
         }
-        shock.net_foreign_income = nfi.clone();
+        for (v, flow) in shock.net_foreign_income.iter_mut().zip(&nfi) {
+            *v += flow;
+        }
 
         let sol = solve_equilibrium(model, &shock, mcp_cfg, prev_sol.as_ref())?;
 
@@ -210,18 +242,22 @@ pub fn run_dynamic_trajectory(
         periods.push(DynamicPeriodState {
             period: t,
             capital_stock: capital.clone(),
-            labor_supply: labor.clone(),
+            labor_supply: shock.labor_endow.clone(),
             actual_ror: actual_ror.clone(),
             expected_ror: expected_ror.clone(),
             investment_shares: inv_shares.clone(),
             domestic_capital_owned: k_dom.clone(),
             foreign_capital_owned: k_for.clone(),
             trust_equity_share: trust_share.clone(),
-            net_foreign_income: nfi,
+            net_foreign_income: shock.net_foreign_income,
             solution: sol.clone(),
         });
 
         // Advance stocks to period t + 1
+        // Price surviving assets at the host investment price before issuing new claims.
+        let surviving = (0..nr)
+            .map(|r| (1. - model.sam.depreciation[r]) * k_for[r] * sol.p_inv[r])
+            .sum::<f64>();
         let mut next_expected_ror = vec![0.0_f64; nr];
         for r in 0..nr {
             let delta = model.sam.depreciation[r];
@@ -237,18 +273,17 @@ pub fn run_dynamic_trajectory(
             let k_dom_dep = (1.0 - delta) * k_dom[r];
             let k_for_dep = (1.0 - delta) * k_for[r];
             let ca = sol.savings[r] - sol.investment_exp[r];
+            trust_value[r] = trust_share[r] * surviving + ca.max(0.);
             if ca >= 0.0 {
                 // Current account surplus: domestic funds all local investment + buys Global Trust claims
                 k_dom[r] = k_dom_dep + real_inv;
                 k_for[r] = k_for_dep;
-                trust_value[r] = (1.0 - delta) * trust_value[r] + ca / sol.p_inv[r];
             } else {
                 // Current account deficit: Global Trust funds foreign share of new local investment
                 let dom_inv = (sol.savings[r] / sol.p_inv[r]).max(0.0).min(real_inv);
                 let for_inv = (real_inv - dom_inv).max(0.0);
                 k_dom[r] = k_dom_dep + dom_inv;
                 k_for[r] = k_for_dep + for_inv;
-                trust_value[r] *= 1.0 - delta;
             }
 
             capital[r] = (1.0 - delta) * capital[r] + real_inv;
@@ -263,13 +298,13 @@ pub fn run_dynamic_trajectory(
         trust_share = normalize_shares(&trust_value);
 
         // Update global investment pool allocation shares via expected RoR differentials
-        let r_bar_terms: Vec<f64> = (0..nr)
-            .map(|r| model.base_inv_shares[r] * next_expected_ror[r])
-            .collect();
-        let r_bar = neumaier_sum(&r_bar_terms);
+        let peak = next_expected_ror
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
         let raw_inv_weights: Vec<f64> = (0..nr)
             .map(|r| {
-                let diff = (next_expected_ror[r] - r_bar).clamp(-2.0, 2.0);
+                let diff = next_expected_ror[r] - peak;
                 model.base_inv_shares[r] * (dyn_cfg.inv_allocation_gamma * diff).exp()
             })
             .collect();

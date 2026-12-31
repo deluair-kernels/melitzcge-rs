@@ -390,6 +390,11 @@ impl CsrMatrix {
             });
         }
         let mut y = vec![0.0_f64; self.nrows];
+        self.multiply_into(x, &mut y);
+        Ok(y)
+    }
+
+    fn multiply_into(&self, x: &[f64], y: &mut [f64]) {
         for (i, y_slot) in y.iter_mut().enumerate() {
             let start = self.row_ptr[i];
             let end = self.row_ptr[i + 1];
@@ -407,7 +412,6 @@ impl CsrMatrix {
             }
             *y_slot = sum + c;
         }
-        Ok(y)
     }
 
     /// Transpose matrix-vector multiply `y = A^T * x`.
@@ -484,6 +488,14 @@ pub fn solve_sparse_gmres(
         return Ok(Vec::new());
     }
 
+    check_finite(b, "GMRES rhs")?;
+    check_finite(&a.values, "GMRES matrix")?;
+    if !tol.is_finite() || tol <= 0. {
+        return Err(CgeError::InvalidParameter {
+            name: "GMRES tolerance",
+            reason: "must be finite and positive".into(),
+        });
+    }
     let b_norm = norm2(b);
     if b_norm == 0.0 {
         return Ok(vec![0.0; n]);
@@ -499,28 +511,26 @@ pub fn solve_sparse_gmres(
     let mut x = vec![0.0_f64; n];
     let mut total_iters = 0usize;
 
+    let mut v_basis = vec![vec![0.; n]; m + 1];
+    let mut h = vec![vec![0.; m]; m + 1];
+    let mut cs = vec![0.; m];
+    let mut sn = vec![0.; m];
+    let mut g = vec![0.; m + 1];
+    let mut z = vec![0.; n];
+    let mut w = vec![0.; n];
+    let mut y = vec![0.; m];
     while total_iters < max_iters {
-        let ax = a.matvec(&x)?;
-        let mut r = vec![0.0_f64; n];
+        a.multiply_into(&x, &mut w);
         for i in 0..n {
-            r[i] = b[i] - ax[i];
+            w[i] = b[i] - w[i];
         }
-        let beta = norm2(&r);
+        let beta = norm2(&w);
         if beta <= tol * b_norm {
             return Ok(x);
         }
-
-        let mut v_basis: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
-        let mut v0 = vec![0.0_f64; n];
-        for i in 0..n {
-            v0[i] = r[i] / beta;
+        for (v, &r) in v_basis[0].iter_mut().zip(&w) {
+            *v = r / beta;
         }
-        v_basis.push(v0);
-
-        let mut h = vec![vec![0.0_f64; m]; m + 1];
-        let mut cs = vec![0.0_f64; m];
-        let mut sn = vec![0.0_f64; m];
-        let mut g = vec![0.0_f64; m + 1];
         g[0] = beta;
 
         let mut k_done = 0usize;
@@ -531,11 +541,12 @@ pub fn solve_sparse_gmres(
             total_iters += 1;
 
             // Right preconditioning z = M^{-1} v_j
-            let mut z = vec![0.0_f64; n];
+
             for i in 0..n {
                 z[i] = inv_diag[i] * v_basis[j][i];
             }
-            let mut w = a.matvec(&z)?;
+            a.multiply_into(&z, &mut w);
+            let before = norm2(&w);
 
             // Modified Gram-Schmidt with re-orthogonalization
             for i in 0..=j {
@@ -545,17 +556,22 @@ pub fn solve_sparse_gmres(
                     w[l] -= hij * v_basis[i][l];
                 }
             }
+            if norm2(&w) < 0.7 * before {
+                for i in 0..=j {
+                    let correction = neumaier_dot(&w, &v_basis[i])?;
+                    h[i][j] += correction;
+                    for (v, &q) in w.iter_mut().zip(&v_basis[i]) {
+                        *v -= correction * q;
+                    }
+                }
+            }
             let h_next = norm2(&w);
             h[j + 1][j] = h_next;
-
-            if h_next > 1e-15 {
-                let mut v_next = vec![0.0_f64; n];
-                for l in 0..n {
-                    v_next[l] = w[l] / h_next;
+            let breakdown = h_next <= f64::EPSILON * before;
+            if !breakdown {
+                for (v, &r) in v_basis[j + 1].iter_mut().zip(&w) {
+                    *v = r / h_next;
                 }
-                v_basis.push(v_next);
-            } else {
-                v_basis.push(vec![0.0_f64; n]);
             }
 
             // Apply previous Givens rotations to column j
@@ -584,13 +600,13 @@ pub fn solve_sparse_gmres(
             g[j + 1] = g_next;
 
             k_done = j + 1;
-            if g[j + 1].abs() <= tol * b_norm {
+            if breakdown || g[j + 1].abs() <= tol * b_norm {
                 break;
             }
         }
 
         // Back-substitution for y in upper-triangular H[0..k_done, 0..k_done]
-        let mut y = vec![0.0_f64; k_done];
+        y.fill(0.);
         for i in (0..k_done).rev() {
             let mut sum = g[i];
             for j in (i + 1)..k_done {
@@ -610,10 +626,8 @@ pub fn solve_sparse_gmres(
             }
         }
 
-        if g[k_done].abs() <= tol * b_norm {
-            check_finite(&x, "solve_sparse_gmres")?;
-            return Ok(x);
-        }
+        // Recheck the true residual at restart, including after Krylov breakdown.
+        check_finite(&x, "solve_sparse_gmres")?;
     }
 
     let ax = a.matvec(&x)?;
@@ -622,7 +636,7 @@ pub fn solve_sparse_gmres(
         final_res[i] = b[i] - ax[i];
     }
     let rel_err = norm2(&final_res) / b_norm;
-    if rel_err <= tol * 10.0 {
+    if rel_err <= tol {
         check_finite(&x, "solve_sparse_gmres")?;
         return Ok(x);
     }
@@ -657,3 +671,68 @@ pub const GAUSS_LEGENDRE_8_WEIGHTS: [f64; 8] = [
     0.111_190_517_226_687_23,
     0.050_614_268_145_188_13,
 ];
+
+/// Column-pivoted Householder QR. Returns a basic least-squares solution and
+/// numerical rank, setting unresolved pivot coordinates to zero.
+pub fn solve_pivoted_qr(n: usize, a: &[f64], b: &[f64]) -> Result<(Vec<f64>, usize)> {
+    if n == 0 || n.checked_mul(n) != Some(a.len()) || b.len() != n {
+        return Err(CgeError::DimensionMismatch {
+            context: "pivoted QR",
+            expected: n,
+            actual: b.len(),
+        });
+    }
+    check_finite(a, "QR matrix")?;
+    check_finite(b, "QR rhs")?;
+    let mut r = a.to_vec();
+    let mut y = b.to_vec();
+    let mut perm: Vec<_> = (0..n).collect();
+    let mut v = vec![0.; n];
+    let mut rank = 0;
+    let mut threshold = 0.;
+    for k in 0..n {
+        let (mut pivot, mut largest) = (k, 0.);
+        for j in k..n {
+            let norm = (k..n).fold(0_f64, |acc, i| acc.hypot(r[i * n + j]));
+            if norm > largest {
+                pivot = j;
+                largest = norm;
+            }
+        }
+        if k == 0 {
+            threshold = f64::EPSILON * n as f64 * largest;
+        }
+        if largest <= threshold {
+            break;
+        }
+        for i in 0..n {
+            r.swap(i * n + k, i * n + pivot);
+        }
+        perm.swap(k, pivot);
+        for i in k..n {
+            v[i] = r[i * n + k] / largest;
+        }
+        v[k] += 1_f64.copysign(v[k]);
+        let beta = 2. / neumaier_dot(&v[k..], &v[k..])?;
+        for j in k..n {
+            let proj = beta * (k..n).map(|i| v[i] * r[i * n + j]).sum::<f64>();
+            for i in k..n {
+                r[i * n + j] -= proj * v[i];
+            }
+        }
+        let proj = beta * neumaier_dot(&v[k..], &y[k..])?;
+        for i in k..n {
+            y[i] -= proj * v[i];
+        }
+        rank += 1;
+    }
+    let mut x = vec![0.; n];
+    for i in (0..rank).rev() {
+        let tail = (i + 1..rank)
+            .map(|j| r[i * n + j] * x[perm[j]])
+            .sum::<f64>();
+        x[perm[i]] = (y[i] - tail) / r[i * n + i];
+    }
+    check_finite(&x, "QR solution")?;
+    Ok((x, rank))
+}

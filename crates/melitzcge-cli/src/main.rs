@@ -4,7 +4,7 @@
 //! - `solve-static`   : Run static Armington/Melitz CGE counterfactual with tariff, CBAM, quota, or wage-floor shocks + Huff-Hertel EV decomposition.
 //! - `solve-dynamic`  : Run GDyn-style multi-period recursive dynamic BAU vs counterfactual trajectory.
 //! - `mcp-demo`       : Solve canonical nonlinear Mixed Complementarity Problem benchmarks (Kojima-Josephy).
-//! - `har-export`     : Export a calibrated SAM preset to a genuine GTAP `.har` binary archive.
+//! - `har-export`     : Export a calibrated SAM preset to a GEMPACK `.har` binary archive.
 //! - `har-inspect`    : Inspect headers, dimensions, and summaries of a `.har` or `.sl4` binary file.
 //! - `bench`          : Run timed Rust performance benchmarks (MCP, static Melitz CGE, GDyn 10-period, scalable 6x5 CGE) and print JSON.
 
@@ -29,11 +29,19 @@ fn main() {
         return;
     }
 
+    if let Err(message) = validate_options(&args[1], &args[2..]) {
+        eprintln!("error: {message}");
+        process::exit(2);
+    }
     let result = match args[1].as_str() {
+        "sam-export" => {
+            load_model(&args[2..]).map(|m| println!("{}", melitzcge_core::sam_to_json(&m.sam)))
+        }
         "solve-static" => cmd_solve_static(&args[2..]),
         "solve-dynamic" => cmd_solve_dynamic(&args[2..]),
         "mcp-demo" => cmd_mcp_demo(&args[2..]),
         "har-export" => cmd_har_export(&args[2..]),
+        "sl4-read" => cmd_sl4_read(&args[2..]),
         "har-inspect" => cmd_har_inspect(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
         other => {
@@ -51,16 +59,53 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "melitzcge 0.1.0 — Pure-Rust Melitz Heterogeneous-Firm & Dynamic Recursive CGE Engine\n\
+        "melitzcge 0.1.0, Pure-Rust Melitz Heterogeneous-Firm & Dynamic Recursive CGE Engine\n\
          \n\
+         Model: --icio DIR [--investment-share F] | --sam FILE.json | --preset NAME\n\
+         Policy: --import-tariff F adds an ad valorem rate on every foreign link\n\
          USAGE:\n\
+           melitzcge sam-export    [model options]\n\
            melitzcge solve-static  [--preset gtap3x3|bhr-melitz|bhr-armington] [--tariff-scale F] [--cbam-eu P] [--quota Q] [--wage-floor F] [--sl4-out PATH] [--json]\n\
            melitzcge solve-dynamic [--preset gtap3x3|bhr-melitz|bhr-armington] [--periods T] [--tariff-scale F] [--cbam-eu P] [--json]\n\
            melitzcge mcp-demo      [--json]\n\
            melitzcge har-export    [--preset gtap3x3|bhr-melitz] --out PATH\n\
+           melitzcge sl4-read      --path PATH\n\
            melitzcge har-inspect   --path PATH\n\
            melitzcge bench         [--iters N] [--json]"
     );
+}
+
+fn validate_options(cmd: &str, args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let valid = match flag.as_str() {
+            "--preset" | "--icio" | "--sam" | "--investment-share" => matches!(
+                cmd,
+                "solve-static" | "solve-dynamic" | "har-export" | "sam-export"
+            ),
+            "--tariff-scale" | "--cbam-eu" | "--import-tariff" => {
+                matches!(cmd, "solve-static" | "solve-dynamic")
+            }
+            "--wage-floor" | "--quota" | "--sl4-out" => cmd == "solve-static",
+            "--periods" => cmd == "solve-dynamic",
+            "--json" => matches!(cmd, "solve-static" | "solve-dynamic" | "mcp-demo" | "bench"),
+            "--iters" => cmd == "bench",
+            "--out" => cmd == "har-export",
+            "--path" => matches!(cmd, "har-inspect" | "sl4-read"),
+            _ => false,
+        };
+        if !valid || !seen.insert(flag) {
+            return Err(format!("unsupported or repeated option {flag}"));
+        }
+        if flag != "--json" && iter.next().is_none_or(|v| v.starts_with("--")) {
+            return Err(format!("missing value for {flag}"));
+        }
+    }
+    if has_flag(args, "--investment-share") && !has_flag(args, "--icio") {
+        return Err("--investment-share requires --icio".into());
+    }
+    Ok(())
 }
 
 fn parse_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -90,8 +135,71 @@ fn load_preset(name: &str) -> Result<CalibratedModel, String> {
     CalibratedModel::from_sam(sam).map_err(|e| e.to_string())
 }
 
+fn load_model(args: &[String]) -> Result<CalibratedModel, String> {
+    if ["--sam", "--icio", "--preset"]
+        .iter()
+        .filter(|flag| has_flag(args, flag))
+        .count()
+        > 1
+    {
+        return Err("choose one model source".into());
+    }
+    let sam = if let Some(dir) = parse_flag_value(args, "--icio") {
+        let share = parse_flag_value(args, "--investment-share")
+            .unwrap_or("0.25")
+            .parse()
+            .map_err(|_| "invalid investment share")?;
+        melitzcge_core::SamDataset::from_icio_dir(Path::new(dir), share)
+    } else if let Some(path) = parse_flag_value(args, "--sam") {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        melitzcge_core::SamDataset::from_json(&bytes)
+    } else {
+        return load_preset(parse_flag_value(args, "--preset").unwrap_or("gtap3x3"));
+    }
+    .map_err(|e| e.to_string())?;
+    CalibratedModel::from_sam(sam).map_err(|e| e.to_string())
+}
+
+fn set_trade_policy(
+    args: &[String],
+    model: &CalibratedModel,
+    policy: &mut PolicyShock,
+    scale: f64,
+    cbam: f64,
+) -> Result<(), String> {
+    let rate: f64 = parse_flag_value(args, "--import-tariff")
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| "invalid tariff")?;
+    if !rate.is_finite() || !scale.is_finite() {
+        return Err("nonfinite tariff input".into());
+    }
+    if !cbam.is_finite() || cbam < 0. {
+        return Err("invalid CBAM price".into());
+    }
+    let nr = model.sam.n_regions();
+    for (i, t) in policy.tariffs.iter_mut().enumerate() {
+        *t *= scale;
+        if i / nr % nr != i % nr {
+            *t += rate;
+        }
+    }
+    if cbam > 0. {
+        let eu = model
+            .sam
+            .regions
+            .iter()
+            .position(|r| r == "EU" || r == "EUR")
+            .ok_or("no EU region")?;
+        if model.sam.co2_intensity.iter().all(|&v| v == 0.) {
+            return Err("SAM has no emissions intensities".into());
+        }
+        policy.carbon_price[eu] = cbam;
+    }
+    Ok(())
+}
+
 fn cmd_solve_static(args: &[String]) -> Result<(), String> {
-    let preset = parse_flag_value(args, "--preset").unwrap_or("gtap3x3");
     let tariff_scale: f64 = parse_flag_value(args, "--tariff-scale")
         .unwrap_or("0.0")
         .parse()
@@ -111,23 +219,19 @@ fn cmd_solve_static(args: &[String]) -> Result<(), String> {
     let sl4_out = parse_flag_value(args, "--sl4-out");
     let json_mode = has_flag(args, "--json");
 
-    let model = load_preset(preset)?;
-    let mcp_cfg = McpConfig::default();
+    let model = load_model(args)?;
+    let mcp_cfg = McpConfig {
+        tolerance: 1e-12,
+        ..Default::default()
+    };
 
     let base_shock = PolicyShock::baseline(&model);
     let base_sol = solve_equilibrium(&model, &base_shock, &mcp_cfg, None)
         .map_err(|e| format!("baseline solve failed: {e}"))?;
 
     let mut cf_shock = base_shock.clone();
-    for t in &mut cf_shock.tariffs {
-        *t *= tariff_scale;
-    }
-    if cbam_eu > 0.0 && model.sam.n_regions() >= 2 {
-        cf_shock.carbon_price[1] = cbam_eu;
-    }
-    if let Some(qmax) = quota_max
-        && model.sam.n_regions() >= 2
-    {
+    set_trade_policy(args, &model, &mut cf_shock, tariff_scale, cbam_eu)?;
+    if let Some(qmax) = quota_max {
         cf_shock.quotas.push(BilateralQuota {
             origin: 0,
             dest: 1,
@@ -135,6 +239,9 @@ fn cmd_solve_static(args: &[String]) -> Result<(), String> {
             max_qty: qmax,
             importer_rent_share: 1.0,
         });
+    }
+    if wage_floor < 0.0 || !wage_floor.is_finite() {
+        return Err("invalid wage floor".into());
     }
     if wage_floor > 0.0 {
         cf_shock.real_wage_floor[0] = wage_floor;
@@ -163,50 +270,28 @@ fn cmd_solve_static(args: &[String]) -> Result<(), String> {
     }
 
     if json_mode {
-        println!("{{");
-        println!("  \"preset\": \"{preset}\",");
-        println!("  \"tariff_scale\": {tariff_scale:.6},");
-        println!("  \"cbam_eu\": {cbam_eu:.6},");
-        println!("  \"solve_ms\": {solve_ms:.4},");
-        println!("  \"mcp_iterations\": {},", cf_sol.mcp.iterations);
-        println!("  \"mcp_residual_inf\": {:.3e},", cf_sol.mcp.residual_inf);
-        println!("  \"walras_residual\": {:.3e},", cf_sol.walras_residual);
-        println!("  \"global_ev\": {:.12},", decomp.global_total_ev);
-        println!("  \"global_allocative\": {:.12},", decomp.global_allocative);
-        println!("  \"global_tot\": {:.12},", decomp.global_terms_of_trade);
+        let regions:Vec<_>=decomp.regions.iter().enumerate().map(|(i,reg)|serde_json::json!({
+            "region":reg.region,"total_ev":reg.total_ev,"ev_pct":reg.ev_pct_consumption,
+            "allocative":reg.allocative_efficiency,"tot":reg.terms_of_trade,
+            "endowment":reg.endowment_capital,"melitz_variety":reg.melitz_variety,
+            "melitz_selection":reg.melitz_selection,"savings_nfi":reg.savings_nfi_reconcile,
+            "substitution":reg.substitution,"accounting_error":reg.component_sum()-reg.total_ev,
+            "wage":cf_sol.wage[i],"rental":cf_sol.rental[i],"cpi":cf_sol.cpi[i],
+            "unemployment":cf_sol.unemployment[i]
+        })).collect();
         println!(
-            "  \"global_melitz_variety\": {:.12},",
-            decomp.global_melitz_variety
+            "{}",
+            serde_json::json!({
+                "preset":model.sam.name,"tariff_scale":tariff_scale,"cbam_eu":cbam_eu,
+                "import_tariff":parse_flag_value(args,"--import-tariff").unwrap_or("0").parse::<f64>().map_err(|_|"invalid tariff")?,
+                "solve_ms":solve_ms,"mcp_iterations":cf_sol.mcp.iterations,
+                "mcp_residual_inf":cf_sol.mcp.residual_inf,"walras_residual":cf_sol.walras_residual,
+                "global_ev":decomp.global_total_ev,"global_allocative":decomp.global_allocative,
+                "global_tot":decomp.global_terms_of_trade,"global_melitz_variety":decomp.global_melitz_variety,
+                "global_melitz_selection":decomp.global_melitz_selection,"regions":regions,
+                "quota_rents":cf_sol.quota_rents,"quota_quantities":cf_shock.quotas.iter().map(|q|cf_sol.bilateral_qty[model.sam.trade_idx(q.sector,q.origin,q.dest)]).collect::<Vec<_>>()
+            })
         );
-        println!(
-            "  \"global_melitz_selection\": {:.12},",
-            decomp.global_melitz_selection
-        );
-        println!("  \"regions\": [");
-        for (i, reg) in decomp.regions.iter().enumerate() {
-            let comma = if i + 1 < decomp.regions.len() {
-                ","
-            } else {
-                ""
-            };
-            println!(
-                "    {{\"region\": \"{}\", \"total_ev\": {:.12}, \"ev_pct\": {:.8}, \"allocative\": {:.12}, \"tot\": {:.12}, \"endowment\": {:.12}, \"melitz_variety\": {:.12}, \"melitz_selection\": {:.12}, \"wage\": {:.12}, \"rental\": {:.12}, \"cpi\": {:.12}, \"unemployment\": {:.12}}}{comma}",
-                reg.region,
-                reg.total_ev,
-                reg.ev_pct_consumption,
-                reg.allocative_efficiency,
-                reg.terms_of_trade,
-                reg.endowment_capital,
-                reg.melitz_variety,
-                reg.melitz_selection,
-                cf_sol.wage[i],
-                cf_sol.rental[i],
-                cf_sol.cpi[i],
-                cf_sol.unemployment[i]
-            );
-        }
-        println!("  ]");
-        println!("}}");
     } else {
         println!(
             "Static CGE Counterfactual: {} (tariff_scale={:.2}, cbam_eu={:.2})",
@@ -248,7 +333,6 @@ fn cmd_solve_static(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_solve_dynamic(args: &[String]) -> Result<(), String> {
-    let preset = parse_flag_value(args, "--preset").unwrap_or("gtap3x3");
     let periods: usize = parse_flag_value(args, "--periods")
         .unwrap_or("10")
         .parse()
@@ -263,17 +347,15 @@ fn cmd_solve_dynamic(args: &[String]) -> Result<(), String> {
         .map_err(|_| "invalid --cbam-eu float".to_string())?;
     let json_mode = has_flag(args, "--json");
 
-    let model = load_preset(preset)?;
-    let mcp_cfg = McpConfig::default();
+    let model = load_model(args)?;
+    let mcp_cfg = McpConfig {
+        tolerance: 1e-12,
+        ..Default::default()
+    };
     let dyn_cfg = DynamicConfig::default_for(&model, periods);
 
     let mut policy = PolicyShock::baseline(&model);
-    for t in &mut policy.tariffs {
-        *t *= tariff_scale;
-    }
-    if cbam_eu > 0.0 && model.sam.n_regions() >= 2 {
-        policy.carbon_price[1] = cbam_eu;
-    }
+    set_trade_policy(args, &model, &mut policy, tariff_scale, cbam_eu)?;
 
     let t0 = Instant::now();
     let comp = run_dynamic_counterfactual(&model, &policy, &dyn_cfg, &mcp_cfg)
@@ -282,7 +364,7 @@ fn cmd_solve_dynamic(args: &[String]) -> Result<(), String> {
 
     if json_mode {
         println!("{{");
-        println!("  \"preset\": \"{preset}\",");
+        println!("  \"preset\": {},", serde_json::json!(model.sam.name));
         println!("  \"periods\": {periods},");
         println!("  \"elapsed_ms\": {elapsed_ms:.4},");
         println!("  \"regions\": [");
@@ -293,7 +375,8 @@ fn cmd_solve_dynamic(args: &[String]) -> Result<(), String> {
                 ""
             };
             println!(
-                "    {{\"region\": \"{name}\", \"cum_discounted_ev\": {:.6}, \"final_capital_pct_diff\": {:.6}, \"final_utility_pct_diff\": {:.6}}}{comma}",
+                "    {{\"region\": {}, \"cum_discounted_ev\": {:.6}, \"final_capital_pct_diff\": {:.6}, \"final_utility_pct_diff\": {:.6}}}{comma}",
+                serde_json::json!(name),
                 comp.cumulative_discounted_ev[r],
                 comp.final_capital_pct_diff[r],
                 comp.final_utility_pct_diff[r]
@@ -388,12 +471,11 @@ fn cmd_mcp_demo(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_har_export(args: &[String]) -> Result<(), String> {
-    let preset = parse_flag_value(args, "--preset").unwrap_or("gtap3x3");
     let out_path =
         parse_flag_value(args, "--out").ok_or_else(|| "missing required --out PATH".to_string())?;
-    let model = load_preset(preset)?;
+    let model = load_model(args)?;
     let har = HarFile::from_sam(&model.sam);
-    har.write_to_path(Path::new(out_path))
+    std::fs::write(out_path, har.to_gempack().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     println!(
         "Exported {} ({} headers) to {}",
@@ -404,16 +486,29 @@ fn cmd_har_export(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_sl4_read(args: &[String]) -> Result<(), String> {
+    let bytes = std::fs::read(parse_flag_value(args, "--path").ok_or("missing --path")?)
+        .map_err(|e| e.to_string())?;
+    let values = HarFile::from_gempack(&bytes)
+        .and_then(|file| file.sl4_cumulative())
+        .map_err(|e| e.to_string())?;
+    println!("{}", serde_json::json!(values));
+    Ok(())
+}
+
 fn cmd_har_inspect(args: &[String]) -> Result<(), String> {
     let path_str = parse_flag_value(args, "--path")
         .ok_or_else(|| "missing required --path PATH".to_string())?;
-    let har = HarFile::read_from_path(Path::new(path_str)).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(path_str).map_err(|e| e.to_string())?;
+    let har = HarFile::from_gempack(&bytes)
+        .or_else(|_| HarFile::from_bytes(&bytes))
+        .map_err(|e| e.to_string())?;
     println!("HAR Archive `{path_str}` ({} headers):", har.headers.len());
     for h in &har.headers {
         let dtype = match &h.data {
             HarData::CharSet { items, .. } => format!("1C (n={})", items.len()),
-            HarData::Real32(v) => format!("RE (n={})", v.len()),
-            HarData::Real64(v) => format!("2R (n={})", v.len()),
+            HarData::Real32(v) => format!("f32 (n={})", v.len()),
+            HarData::Real64(v) => format!("f64 (n={})", v.len()),
             HarData::Int32(v) => format!("2I (n={})", v.len()),
         };
         println!(
@@ -438,6 +533,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     };
 
     // Benchmark 1: Kojima-Josephy 4D MCP (1000 solves for high-resolution timing)
+    if iters == 0 {
+        return Err("iters must be positive".into());
+    }
     let kj_iters = (iters * 40).max(200);
     let kj_f = |x: &[f64]| {
         Ok(vec![

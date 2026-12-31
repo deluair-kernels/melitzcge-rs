@@ -8,3 +8,10 @@ repository.workspace = true
 description.workspace = true
 
 [dependencies]
+csv = { version = "1.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
+
+[features]
+default = ["files"]
+files = ["dep:csv", "dep:serde", "dep:serde_json"]

@@ -1,60 +1,28 @@
-# Codebase Ledger — `melitzcge-rs`
+# melitzcge-rs codebase ledger
 
-Authoritative architectural map, numerical invariants, and module ledger for `melitzcge-rs`.
+## 2026-12-30 | Architecture and units
 
-## Workspace Layout
+* The edition 2024 workspace contains `melitzcge-core` and the `melitzcge` CLI. Release builds use optimization level 3, fat LTO, one codegen unit and abort on panic. Unsafe Rust is forbidden. The default `files` feature uses csv, serde and serde_json. The core without default features has no external dependencies.
+* `files.rs` joins the three [2020 ICIO extract tables](../data/MANIFEST.md) by key. The first encounter of each factor-table label defines index order. SAM storage is row-major. Intermediate amounts use region × input × using sector. Trade uses sector × origin × destination. Amounts in this extract are trillions of USD. A tariff power of one becomes a rate of zero.
+* `model.rs` calibrates regional savings and world investment shares separately. Domestic sales count in output. Imported bundles use buyer values and tariff-inclusive base prices. Labor and capital payments calibrate endowments at unit benchmark prices. CPI in the first region fixes the numeraire. Its omitted capital balance is measured independently.
+* `trade.rs` implements calibrated CES, nested Armington and CET. `melitz.rs` uses Pareto selection, market overhead and sunk entry. Participation fractions are assumptions. At interior cutoffs, variable, market and entry costs absorb fractions (σ−1)/σ, (k−σ+1)/(kσ) and (σ−1)/(kσ) of revenue. The full-participation case uses actual demand. Zero benchmark links have no calibrated entry channel.
+* `mcp.rs` applies the Fischer-Burmeister function to lower bounds, reverses signs for upper bounds and nests both functions for boxes. Fixed rows use lower minus x. The origin derivative uses the symmetric Clarke element. `math.rs` provides equilibrated LU, column-pivoted QR and CSR GMRES with diagonal right preconditioning.
+* `dynamic.rs` carries depreciated capital plus real investment. The trust revalues surviving foreign assets at host investment prices. Surplus savings purchase new claims. Rental flows use the preceding period's rentals. An empty portfolio has zero value. Normalized shares provide weights only. Capital and investment shares are endogenous.
+* `welfare.rs` uses CPI at baseline times the difference in consumption volume for EV. Its discrete accounting applies Δ(xy) = mean(x)Δy + mean(y)Δx at each step. Origin selection uses the gap between output-weighted unit cost changes and FOB price changes. Destination variety uses buyer price changes relative to the composite price index. Terms of trade cancel globally before regional deflation. Steps also measure substitution, endowments, distortion volumes, investment prices, savings, NFI and transferred quota rents.
 
-```
-melitzcge-rs/
-├── Cargo.toml                         # Workspace root (edition 2024, release LTO=thin)
-├── LICENSE                            # MIT
-├── README.md                          # Verified benchmarks, quickstart, honest limits
-├── docs/CODEBASE_LEDGER.md            # This architectural ledger
-├── scripts/verify.sh                  # 100% local CI verification gate (exit 0 required)
-├── benchmarks/
-│   ├── bench_c.c                      # Symmetric C99 (-O3) Fischer-Burmeister MCP silicon benchmark
-│   ├── bench_parity.py                # Python/NumPy/SciPy parity + HAR interop + benchmark harness
-│   └── results.json                   # Real same-host measured benchmark & parity receipt
-└── crates/
-    ├── melitzcge-core/                # Pure Rust std, #![forbid(unsafe_code)], 0 deps, 0 unwrap/expect
-    │   ├── src/lib.rs                 # Public API re-exports
-    │   ├── src/error.rs               # Typed CgeError enum + Result<T>
-    │   ├── src/math.rs                # Neumaier summation, Xoshiro256++, equilibrated LU, CSR + GMRES(m)
-    │   ├── src/mcp.rs                 # Semismooth Fischer-Burmeister Newton-Krylov MCP solver
-    │   ├── src/trade.rs               # Calibrated-share CES, nested Armington, CET revenue/supply
-    │   ├── src/melitz.rs              # Melitz (2003)/BHR (2011)/GTAP-HET Pareto heterogeneous firms
-    │   ├── src/model.rs               # Multi-region multi-sector CGE MCP engine (tariffs/CBAM/quotas/wages)
-    │   ├── src/dynamic.rs             # GDyn recursive capital accumulation, adaptive RoR, Global Trust equity
-    │   ├── src/welfare.rs             # Exact Hicksian EV & homotopy Huff-Hertel + Melitz decomposition
-    │   ├── src/io.rs                  # Native GTAP HAR & SL4 binary I/O, JSON export, SAM presets
-    │   └── tests/cge_suite.rs         # 13 comprehensive analytical, parity, dynamic, and I/O tests
-    └── melitzcge-cli/                 # Depends strictly on melitzcge-core only
-        └── src/main.rs                # CLI: solve-static, solve-dynamic, mcp-demo, har-export/inspect, bench
-```
+## 2026-12-30 | Resolved and verified
 
-## Key Mathematical & Numerical Invariants
+* **VERIFIED** against the staged files. SHA-256, dimensions, source precision and provenance limitations are recorded in the manifest. Python independently reconstructs the accounts from CSV. The local gate checks the manifest, the measured README rows and the [benchmark receipt](../benchmarks/results.json). Missing numeric fields, NaN, infinity and negative payments were also rejected in a temporary copy.
+* **VERIFIED** with the release suite and CLI. The SAM round-trips through full JSON. The simultaneous 0.012 import cap and 1.01 real wage floor bind in the ICIO example. The gate also runs five recursive periods. The original synthetic regressions remain separate from the empirical timings.
+* **VERIFIED** using a rank-two matrix with three columns and a fixed-coordinate MCP with redundant equations. Singular Newton steps no longer form normal equations. GMRES reuses its Krylov buffers, reorthogonalizes when projection reduces the norm substantially and checks the true residual. Nonfinite parameters, malformed quota vectors and duplicate links are rejected before indexing.
+* **VERIFIED** by independent accounting. The previous savings component absorbed all unexplained EV. Savings and international transfers now come from solved flows. The difference between component sum and endpoint EV is reported independently. The recursive closure previously discarded policy TFP and initialized a fictitious portfolio for zero foreign ownership. Both paths were corrected.
+* **VERIFIED** with [HARPY revision bfacf95](https://github.com/GEMPACKsoftware/HARPY/tree/bfacf95ec5a54f18054af41f900d10579887ba15/harpy/tests/testdata). The standard reader opened test.har, test_read.har, setsnew7.har, Mdatnew7.har and SJSUB.sl4. All 11 cumulative SL4 variable vectors matched HARPY in Fortran order. HARPY loaded all 12 exported ICIO tables using NumPy's legacy chararray alias. This external fixture check was manual. The offline gate independently decodes the exported 1C and 2R records and checks the rounded tables against CSV.
+* **VERIFIED** with nine measurements after warm-up. The full SciPy comparison covers all 102 unknowns, regional CPIs and EVs. The separate capacity benchmark uses 36 activities and 5,184 joint interventions. All four engines use the same diagonal elimination and 32 projected sweeps. The gate compares all 186,624 cells, the mean checksum and the projected residual. The cells represent simulations of one year's accounts.
+* **VERIFIED** with local rustfmt, Clippy, all 13 Rust tests, CLI smoke checks, live numerical parity and the tracked-file scan. No hosted CI configuration. The worktree runner marker is ignored.
 
-1. **Zero-Dependency & Memory-Safety Guarantee:** `crates/melitzcge-core/Cargo.toml` has an empty `[dependencies]` table and enforces `#![forbid(unsafe_code)]`. All fallible paths return `Result<T, CgeError>`; `scripts/verify.sh` enforces zero `.unwrap()` / `.expect()` in library source.
-2. **Doubly-Bounded Fischer-Burmeister MCP Formulation (`mcp.rs`):**
-   - Free: $\Phi_i = -F_i(x)$
-   - Lower-bounded ($l_i > -\infty, u_i = +\infty$): $\Phi_i = \phi(x_i - l_i, F_i(x))$
-   - Upper-bounded ($l_i = -\infty, u_i < +\infty$): $\Phi_i = -\phi(u_i - x_i, -F_i(x))$
-   - Doubly-bounded ($l_i < u_i$ finite): $\Phi_i = \phi(x_i - l_i, \phi(u_i - x_i, -F_i(x)))$ (Billups-Ferris sign-consistent formulation where interior $\nabla \Phi_i = -\nabla F_i$).
-   - At degenerate kinks $(0,0)$, Clarke subgradient uses $(1/\sqrt{2} - 1, 1/\sqrt{2} - 1) \in \partial_B \phi(0,0)$.
-3. **Exact Melitz Resource Exhaustion (`melitz.rs`):**
-   - Variable cost $\frac{\sigma-1}{\sigma} R_r$ + bilateral fixed market-access cost $\frac{k-\sigma+1}{k\sigma} R_r$ + sunk entry cost $\frac{\sigma-1}{k\sigma} R_r = R_r$ identically.
-   - Calibration requires $k > \sigma - 1 + 0.05$ and $\sigma > 1.05$; violates cleanly with `CgeError::InvalidParameter`.
-4. **Exact Walras' Law Closure (`model.rs`):**
-   - Region-0 capital market clearing is dropped and replaced by exact numeraire $\text{CPI}_0 - 1 = 0$.
-   - The dropped region-0 capital excess demand is computed independently and exposed as `EquilibriumSolution::walras_residual` (verified $< 10^{-12}$ on all presets and counterfactuals).
-5. **GDyn Stock-Flow & Equity Identities (`dynamic.rs`):**
-   - Every period enforces $K_{r,t+1} = (1 - \delta_r) K_{r,t} + I_{r,t}$, $K^{\text{dom}}_{r,t} + K^{\text{for}}_{r,t} = K_{r,t}$, $\sum_r \theta^{\text{trust}}_{r,t} = 1$, and $\sum_r \text{NFI}_{r,t} = 0$.
-6. **Huff-Hertel + Melitz EV Decomposition (`welfare.rs`):**
-   - Integrates along $M$-step solved homotopy path $\lambda \in [0, 1]$ from base to counterfactual, decomposing Hicksian $\text{EV}_r = \text{CPI}^0_r (U^1_r - U^0_r)$ into Allocative Efficiency, Terms of Trade (globally zero-sum up to CPI deflator differences), Endowment/Capital, Melitz Love-of-Variety, Melitz Productivity Selection, and Savings/NFI reconciliation (`component_sum() == total_ev` to `< 1e-12`).
-7. **Local-Only CI Policy:** Zero GitHub-hosted workflow files (`.github/workflows/` absent). All verification runs locally via `bash scripts/verify.sh`.
+## 2026-12-30 | Open limits
 
-## Known Gotchas & Design Choices
-
-- **Dense LU Inner Loop (`math.rs`):** Uses `split_at_mut` + zipped slice iterators to eliminate bounds checking in safe Rust, bringing 64D nonlinear MCP within `1.18x` of `clang -O3 -march=native` C99.
-- **Kojima-Josephy Dual Solutions:** Kojima-Josephy (1979) has two exact analytical solutions: non-degenerate `(1, 0, 3, 0)` (reached from `(1,1,1,1)`) and degenerate `(sqrt(6)/2, 0, 0, 0.5)` (reached from `(1.2, 0, 0, 0.6)` where $x_2 = F_2(x^*) = 0$). Both are verified in `tests/cge_suite.rs`.
-- **HAR Binary Layout (`io.rs`):** Uses standard 4-byte little-endian Fortran record prefix/suffix markers around header name, 84+ byte descriptor, and typed payload (`1C`, `RE`, `2R`, `2I`), verified cross-language by independent Python `struct.unpack` decoding in `benchmarks/bench_parity.py`.
+* **High, provenance**. The original release edition, aggregation map and factor split construction are unconfirmed. The simulation's investment split, elasticities and dynamic defaults are assumptions. No observed firm entry series or emissions data accompany the extract.
+* **Medium, scale**. The general MCP still assembles dense Jacobians before optional CSR conversion. No full-scale GTAP timing or commercial PATH comparison. The capacity benchmark is a separate constrained input-output kernel. The saved Rust median is within 1% of Clang and below the requested 10× speedup over NumPy.
+* **Medium, interoperability**. `gempack.rs` handles version 1 little-endian 1C, 2I, 2R and full/sparse RE/RL. It reads numeric values without retaining full set metadata. Export folds trailing dimensions into columns and rounds to f32. Cumulative SL4 reading omits subtotals. `io.rs` retains the legacy compact f64 format for `Sl4Archive` and `HarFile::to_bytes`. Use `to_gempack` for external tables.
+* **Medium, interpretation**. The welfare split is model-specific. Finite-step effects depend on the chosen path, including quota activation on the first positive step. CES final demand and pooled claims simplify GTAP and GDyn. No estimator, sampling-error model or statistical standard errors are implied.

@@ -7,6 +7,26 @@
 use crate::error::{CgeError, Result};
 use crate::math::neumaier_sum;
 
+#[derive(Default)]
+struct Compensated {
+    sum: f64,
+    correction: f64,
+}
+impl Compensated {
+    fn push(&mut self, x: f64) {
+        let t = self.sum + x;
+        self.correction += if self.sum.abs() >= x.abs() {
+            (self.sum - t) + x
+        } else {
+            (x - t) + self.sum
+        };
+        self.sum = t;
+    }
+    fn total(self) -> f64 {
+        self.sum + self.correction
+    }
+}
+
 const CD_EPS: f64 = 1e-7;
 
 /// Validate that CES/CET shares are non-negative and sum to 1 (within tolerance).
@@ -63,7 +83,7 @@ pub fn ces_unit_cost(
     }
 
     if (sigma - 1.0).abs() < CD_EPS {
-        let mut terms = Vec::with_capacity(n);
+        let mut terms = Compensated::default();
         for i in 0..n {
             if shares[i] <= 0.0 {
                 continue;
@@ -76,11 +96,11 @@ pub fn ces_unit_cost(
             }
             terms.push(shares[i] * (prices[i] / base_prices[i]).ln());
         }
-        return Ok(neumaier_sum(&terms).exp());
+        return Ok(terms.total().exp());
     }
 
     let exp_p = 1.0 - sigma;
-    let mut terms = Vec::with_capacity(n);
+    let mut terms = Compensated::default();
     for i in 0..n {
         if shares[i] <= 0.0 {
             continue;
@@ -93,7 +113,7 @@ pub fn ces_unit_cost(
         }
         terms.push(shares[i] * (prices[i] / base_prices[i]).powf(exp_p));
     }
-    let acc = neumaier_sum(&terms);
+    let acc = terms.total();
     if acc <= 0.0 || !acc.is_finite() {
         return Err(CgeError::NonFiniteValue {
             context: "ces_unit_cost",
@@ -153,7 +173,7 @@ pub fn armington_nested_block(
     composite_qty: f64,
 ) -> Result<(f64, f64, Vec<f64>)> {
     let n_reg = buyer_prices.len();
-    if base_imp_shares.len() != n_reg || base_buyer_prices.len() != n_reg {
+    if dest >= n_reg || base_imp_shares.len() != n_reg || base_buyer_prices.len() != n_reg {
         return Err(CgeError::DimensionMismatch {
             context: "armington_nested_block",
             expected: n_reg,
@@ -172,29 +192,18 @@ pub fn armington_nested_block(
     let top_base = [base_buyer_prices[dest], 1.0];
     let p_comp = ces_unit_cost(&top_shares, &top_prices, &top_base, sigma_d)?;
 
-    let top_q = ces_demands(
-        &top_shares,
-        &top_prices,
-        &top_base,
-        sigma_d,
-        composite_qty,
-        p_comp,
-    )?;
-    let mut q_bilateral = vec![0.0_f64; n_reg];
-    q_bilateral[dest] = top_q[0];
-
+    let mut q_bilateral = vec![0.; n_reg];
+    q_bilateral[dest] = composite_qty
+        * (base_dom_share / top_base[0])
+        * (p_comp / (top_prices[0] / top_base[0])).powf(sigma_d);
     if imp_share_top > 1e-14 {
-        let imp_q = ces_demands(
-            base_imp_shares,
-            buyer_prices,
-            base_buyer_prices,
-            sigma_m,
-            top_q[1],
-            p_imp,
-        )?;
+        let imports = composite_qty * imp_share_top * (p_comp / p_imp).powf(sigma_d);
         for r in 0..n_reg {
-            if r != dest {
-                q_bilateral[r] = imp_q[r];
+            if r != dest && base_imp_shares[r] > 0. {
+                let base = base_buyer_prices[r];
+                q_bilateral[r] = imports
+                    * (base_imp_shares[r] / base)
+                    * (p_imp / (buyer_prices[r] / base)).powf(sigma_m);
             }
         }
     }
@@ -228,7 +237,7 @@ pub fn cet_unit_revenue(
         });
     }
     let exp_p = 1.0 + omega;
-    let mut terms = Vec::with_capacity(n);
+    let mut terms = Compensated::default();
     for i in 0..n {
         if shares[i] <= 0.0 {
             continue;
@@ -241,7 +250,7 @@ pub fn cet_unit_revenue(
         }
         terms.push(shares[i] * (prices[i] / base_prices[i]).powf(exp_p));
     }
-    let acc = neumaier_sum(&terms);
+    let acc = terms.total();
     if acc <= 0.0 || !acc.is_finite() {
         return Err(CgeError::NonFiniteValue {
             context: "cet_unit_revenue",

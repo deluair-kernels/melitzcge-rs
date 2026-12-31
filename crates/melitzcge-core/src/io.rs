@@ -1,7 +1,7 @@
-//! Native GTAP HAR (Header Array) & SL4 binary readers/writers, SAM CSV/JSON I/O,
+//! Compact f64 archive readers/writers, SAM JSON export,
 //! and calibrated benchmark dataset constructors (`gtap_3x3`, `bhr_2x2`, `scalable_gtap`).
 //!
-//! GTAP HAR binary format follows GEMPACK Fortran unformatted sequential records:
+//! Compact archives share the framing of GEMPACK Fortran unformatted sequential records:
 //! each record is framed by a 4-byte little-endian byte length before and after the payload.
 
 use std::fs;
@@ -11,16 +11,16 @@ use crate::error::{CgeError, Result};
 use crate::math::{DeterministicRng, neumaier_sum};
 use crate::model::{CalibratedModel, EquilibriumSolution, SamDataset, SectorStructure};
 
-/// Data payload types supported in GTAP HAR binary files.
+/// Array payloads in row-major order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarData {
     /// `1C`: fixed-width ASCII set labels.
     CharSet { width: usize, items: Vec<String> },
-    /// `RE`: 32-bit IEEE-754 floating point array (column-major / Fortran order).
+    /// `RE`, `RL` and standard `2R` use single precision.
     Real32(Vec<f32>),
-    /// `2R`: 64-bit IEEE-754 floating point array (column-major / Fortran order).
+    /// Compact archive only. GEMPACK table export rounds to single precision.
     Real64(Vec<f64>),
-    /// `2I`: 32-bit signed integer array (column-major / Fortran order).
+    /// `2I`: 32-bit signed integer array.
     Int32(Vec<i32>),
 }
 
@@ -83,7 +83,7 @@ impl HarFile {
         self.headers.iter().find(|h| h.name == key)
     }
 
-    /// Serialize into standard GEMPACK Fortran unformatted sequential binary bytes.
+    /// Serialize the project-specific f64 format. Use to_gempack for interchange.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         for h in &self.headers {
@@ -173,13 +173,13 @@ impl HarFile {
         Ok(buf)
     }
 
-    /// Parse a GTAP `.har` binary byte slice.
+    /// Parse a compact f64 archive. Use from_gempack for standard HAR.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut cursor = 0usize;
         let mut headers = Vec::new();
         while cursor < bytes.len() {
             let name_rec = read_fortran_record(bytes, &mut cursor, "HAR")?;
-            if name_rec.len() < 4 {
+            if name_rec.len() != 4 {
                 return Err(CgeError::FormatError {
                     format: "HAR",
                     message: format!("header name record too short ({} bytes)", name_rec.len()),
@@ -189,7 +189,11 @@ impl HarFile {
             name.copy_from_slice(&name_rec[0..4]);
 
             let desc_rec = read_fortran_record(bytes, &mut cursor, "HAR")?;
-            if desc_rec.len() < 84 {
+            if desc_rec.len() < 84
+                || &desc_rec[..4] != b"    "
+                || &desc_rec[6..10] != b"FULL"
+                || headers.iter().any(|h: &HarHeader| h.name == name)
+            {
                 return Err(CgeError::FormatError {
                     format: "HAR",
                     message: format!("descriptor record too short ({} bytes)", desc_rec.len()),
@@ -201,7 +205,7 @@ impl HarFile {
                 .to_string();
             let ndims =
                 i32::from_le_bytes([desc_rec[80], desc_rec[81], desc_rec[82], desc_rec[83]]);
-            if ndims < 0 || desc_rec.len() < 84 + (ndims as usize) * 4 {
+            if !(0..=7).contains(&ndims) || desc_rec.len() != 84 + (ndims as usize) * 4 {
                 return Err(CgeError::FormatError {
                     format: "HAR",
                     message: format!("invalid ndims={ndims} in descriptor"),
@@ -226,6 +230,21 @@ impl HarFile {
             }
 
             let data_rec = read_fortran_record(bytes, &mut cursor, "HAR")?;
+            let size = dims
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| CgeError::FormatError {
+                    format: "HAR",
+                    message: "dimension overflow".into(),
+                })?;
+            if type_code != b"1C"
+                && size.checked_mul(if type_code == b"2R" { 8 } else { 4 }) != Some(data_rec.len())
+            {
+                return Err(CgeError::FormatError {
+                    format: "HAR",
+                    message: "numeric shape mismatch".into(),
+                });
+            }
             let data = match type_code {
                 b"1C" => {
                     if data_rec.len() < 8 {
@@ -240,7 +259,11 @@ impl HarFile {
                     let count =
                         i32::from_le_bytes([data_rec[4], data_rec[5], data_rec[6], data_rec[7]])
                             as usize;
-                    if data_rec.len() < 8 + width * count {
+                    if width == 0
+                        || width > i32::MAX as usize
+                        || count != size
+                        || width.checked_mul(count) != Some(data_rec.len() - 8)
+                    {
                         return Err(CgeError::FormatError {
                             format: "HAR",
                             message: "1C payload truncated".to_string(),
@@ -332,7 +355,7 @@ impl HarFile {
         Self::from_bytes(&bytes)
     }
 
-    /// Export a [`SamDataset`] to a GTAP-compatible [`HarFile`] containing standard headers
+    /// Map SAM arrays to named tables for compact or GEMPACK export.
     /// (`REG `, `COMM`, `VLAB`, `VCAP`, `VINT`, `VFOB`, `TMS `, `CONS`, `INV `, `CO2I`, `DEPR`, `ELAS`).
     pub fn from_sam(sam: &SamDataset) -> Self {
         let nr = sam.n_regions();
@@ -427,7 +450,7 @@ impl Default for HarFile {
     }
 }
 
-/// Native GEMPACK-style SL4 binary solution archive storing percentage-change results.
+/// Project-specific lossless solution archive storing percentage-change results.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sl4Archive {
     pub model_name: String,
@@ -582,6 +605,21 @@ impl Sl4Archive {
 
         let meta = get_str_list("SL4M")?;
         let model_name = meta.first().cloned().unwrap_or_default();
+        let nr = get_str_list("REG")?.len();
+        let ns = get_str_list("COMM")?.len();
+        for key in ["QO", "PM", "PW", "PK", "EV", "MELM"] {
+            let expected = if matches!(key, "QO" | "PM" | "MELM") {
+                vec![nr, ns]
+            } else {
+                vec![nr]
+            };
+            if har.get(key).is_none_or(|h| h.dims != expected) {
+                return Err(CgeError::FormatError {
+                    format: "SL4",
+                    message: format!("shape mismatch for {key}"),
+                });
+            }
+        }
         Ok(Self {
             model_name,
             regions: get_str_list("REG ")?,
@@ -596,14 +634,14 @@ impl Sl4Archive {
     }
 }
 
-fn write_fortran_record(buf: &mut Vec<u8>, payload: &[u8]) {
+pub(crate) fn write_fortran_record(buf: &mut Vec<u8>, payload: &[u8]) {
     let len = payload.len() as u32;
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(payload);
     buf.extend_from_slice(&len.to_le_bytes());
 }
 
-fn read_fortran_record<'a>(
+pub(crate) fn read_fortran_record<'a>(
     bytes: &'a [u8],
     cursor: &mut usize,
     fmt: &'static str,
@@ -872,7 +910,7 @@ pub fn preset_gtap_3x3() -> Result<SamDataset> {
     )
 }
 
-/// Canonical 2-region x 2-sector Balistreri-Hillberry-Rutherford (2011) benchmark
+/// Synthetic 2-region x 2-sector Balistreri-Hillberry-Rutherford (2011) benchmark
 /// parameterized either as Melitz (`melitz = true`) or static Armington (`melitz = false`)
 /// on the exact same underlying SAM for direct welfare amplification comparison.
 pub fn preset_bhr_2x2(melitz: bool) -> Result<SamDataset> {
@@ -909,41 +947,8 @@ pub fn preset_bhr_2x2(melitz: bool) -> Result<SamDataset> {
     )
 }
 
-/// Export a compact JSON representation of a [`SamDataset`] (zero external deps).
+/// Export the full SAM with the same schema accepted by SamDataset::from_json.
+#[cfg(feature = "files")]
 pub fn sam_to_json(sam: &SamDataset) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!("  \"name\": \"{}\",\n", sam.name));
-    out.push_str(&format!("  \"n_regions\": {},\n", sam.n_regions()));
-    out.push_str(&format!("  \"n_sectors\": {},\n", sam.n_sectors()));
-    out.push_str("  \"regions\": [");
-    for (i, r) in sam.regions.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("\"{r}\""));
-    }
-    out.push_str("],\n  \"sectors\": [");
-    for (i, s) in sam.sectors.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("\"{s}\""));
-    }
-    out.push_str("],\n  \"labor_endow\": ");
-    push_f64_array(&mut out, &sam.labor_endow);
-    out.push_str(",\n  \"capital_endow\": ");
-    push_f64_array(&mut out, &sam.capital_endow);
-    out.push_str("\n}\n");
-    out
-}
-
-fn push_f64_array(out: &mut String, arr: &[f64]) {
-    out.push('[');
-    for (i, &v) in arr.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("{v:.6}"));
-    }
-    out.push(']');
+    serde_json::json!(sam).to_string()
 }

@@ -9,12 +9,15 @@ use crate::error::{CgeError, Result};
 use crate::math::neumaier_sum;
 use crate::mcp::{McpConfig, McpSolution, solve_mcp};
 use crate::melitz::{MelitzSectorParams, MelitzSectorState};
-use crate::trade::{
-    armington_nested_block, ces_demands, ces_unit_cost, cet_supplies, cet_unit_revenue,
-};
+use crate::trade::{armington_nested_block, ces_unit_cost, cet_supplies, cet_unit_revenue};
 
 /// Market structure of a sector.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    feature = "files",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum SectorStructure {
     /// Constant-returns-to-scale nested Armington CES trade with optional CET export supply.
     Armington {
@@ -49,6 +52,11 @@ pub struct BilateralQuota {
 
 /// Social Accounting Matrix (SAM) & structural parameterization for a multi-region CGE model.
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    feature = "files",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SamDataset {
     pub name: String,
     pub regions: Vec<String>,
@@ -140,11 +148,70 @@ impl SamDataset {
             });
         }
 
+        for labels in [&self.regions, &self.sectors] {
+            if labels.iter().any(|s| s.trim().is_empty())
+                || labels
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != labels.len()
+            {
+                return Err(CgeError::CalibrationError {
+                    message: "empty or duplicate SAM label".into(),
+                });
+            }
+        }
+        let amounts = [
+            &self.va_labor,
+            &self.va_capital,
+            &self.intermediate_use,
+            &self.consumption,
+            &self.investment,
+            &self.trade_fob,
+            &self.co2_intensity,
+            &self.sigma_va,
+            &self.sigma_cons,
+        ];
+        if amounts
+            .into_iter()
+            .flatten()
+            .any(|&v| !v.is_finite() || v < 0.)
+            || self
+                .labor_endow
+                .iter()
+                .chain(&self.capital_endow)
+                .any(|&v| !v.is_finite() || v <= 0.)
+            || self
+                .base_tariffs
+                .iter()
+                .any(|&v| !v.is_finite() || v <= -1.)
+            || self.depreciation.iter().any(|v| !(0.0..=1.0).contains(v))
+            || self.sector_structures.iter().any(|s| match *s {
+                SectorStructure::Armington {
+                    sigma_d,
+                    sigma_m,
+                    cet_omega,
+                } => {
+                    [sigma_d, sigma_m].iter().any(|&v| !v.is_finite() || v < 0.)
+                        || cet_omega.is_some_and(|v| !v.is_finite() || v <= 0.)
+                }
+                SectorStructure::Melitz { sigma, pareto_k } => {
+                    !sigma.is_finite()
+                        || !pareto_k.is_finite()
+                        || sigma <= 1.05
+                        || pareto_k <= sigma - 1. + 0.05
+                }
+            })
+        {
+            return Err(CgeError::CalibrationError {
+                message: "invalid SAM amount, elasticity, endowment or rate".into(),
+            });
+        }
         // Check factor market balance
         for r in 0..nr {
             let l_sum: f64 = (0..ns).map(|s| self.va_labor[self.rs_idx(r, s)]).sum();
             let k_sum: f64 = (0..ns).map(|s| self.va_capital[self.rs_idx(r, s)]).sum();
-            if (l_sum - self.labor_endow[r]).abs() > 1e-6 * self.labor_endow[r].max(1.0) {
+            if (l_sum - self.labor_endow[r]).abs() > 1e-10 * self.labor_endow[r].max(1.0) {
                 return Err(CgeError::CalibrationError {
                     message: format!(
                         "region {} labor endowment ({:.6}) != sum of sector VA labor ({:.6})",
@@ -152,7 +219,7 @@ impl SamDataset {
                     ),
                 });
             }
-            if (k_sum - self.capital_endow[r]).abs() > 1e-6 * self.capital_endow[r].max(1.0) {
+            if (k_sum - self.capital_endow[r]).abs() > 1e-10 * self.capital_endow[r].max(1.0) {
                 return Err(CgeError::CalibrationError {
                     message: format!(
                         "region {} capital endowment ({:.6}) != sum of sector VA capital ({:.6})",
@@ -173,7 +240,7 @@ impl SamDataset {
                 let rev_total: f64 = (0..nr)
                     .map(|d| self.trade_fob[self.trade_idx(s, r, d)])
                     .sum();
-                if (cost_total - rev_total).abs() > 1e-5 * rev_total.max(1.0) {
+                if (cost_total - rev_total).abs() > 1e-10 * rev_total.max(1.0) {
                     return Err(CgeError::CalibrationError {
                         message: format!(
                             "zero-profit violation in ({}, {}): cost={cost_total:.6} vs FOB revenue={rev_total:.6}",
@@ -195,7 +262,7 @@ impl SamDataset {
                 let final_dem =
                     self.consumption[self.rs_idx(r, s)] + self.investment[self.rs_idx(r, s)];
                 let dem_total = int_dem + final_dem;
-                if (supply_buyer - dem_total).abs() > 1e-5 * supply_buyer.max(1.0) {
+                if (supply_buyer - dem_total).abs() > 1e-10 * supply_buyer.max(1.0) {
                     return Err(CgeError::CalibrationError {
                         message: format!(
                             "composite balance violation in ({}, {}): supply={supply_buyer:.6} vs demand={dem_total:.6}",
@@ -255,8 +322,33 @@ impl PolicyShock {
         }
     }
 
+    pub(crate) fn interpolate_for_model(
+        &self,
+        target: &Self,
+        lambda: f64,
+        model: &CalibratedModel,
+    ) -> Self {
+        if lambda == 1. {
+            return target.clone();
+        }
+        let mut result = self.interpolate(target, lambda);
+        if self.savings_rates.is_some() || target.savings_rates.is_some() {
+            let a = self
+                .savings_rates
+                .as_ref()
+                .unwrap_or(&model.base_savings_rate);
+            let b = target
+                .savings_rates
+                .as_ref()
+                .unwrap_or(&model.base_savings_rate);
+            result.savings_rates =
+                Some(a.iter().zip(b).map(|(x, y)| x + lambda * (y - x)).collect());
+        }
+        result
+    }
+
     /// Linearly interpolate between `self` (`lambda = 0`) and `target` (`lambda = 1`)
-    /// for homotopy continuation and exact Gauss-Legendre path-integral welfare decomposition.
+    /// for homotopy continuation. Quota lists switch at the first positive step.
     pub fn interpolate(&self, target: &Self, lambda: f64) -> Self {
         let lerp = |a: &[f64], b: &[f64]| -> Vec<f64> {
             a.iter()
@@ -720,6 +812,8 @@ fn evaluate_cge_system(
     let mut unit_cost = vec![0.0_f64; nr * ns];
     let mut labor_dem = vec![0.0_f64; nr];
     let mut cap_dem = vec![0.0_f64; nr];
+    let mut int_cost_terms = Vec::with_capacity(ns);
+    let ones = vec![1.; ns];
     let mut int_dem = vec![0.0_f64; nr * ns];
 
     for r in 0..nr {
@@ -732,7 +826,7 @@ fn evaluate_cge_system(
             let p_va_raw = ces_unit_cost(&va_shares, &va_prices, &va_base, model.sam.sigma_va[s])?;
             let p_va = p_va_raw / tfp;
 
-            let mut int_cost_terms = Vec::with_capacity(ns);
+            int_cost_terms.clear();
             for si in 0..ns {
                 let a = model.a_io[(r * ns + si) * ns + s];
                 int_cost_terms.push(a * p_comp[r * ns + si]);
@@ -741,16 +835,8 @@ fn evaluate_cge_system(
             unit_cost[rs] = model.theta_va[rs] * p_va + neumaier_sum(&int_cost_terms);
 
             let va_qty = (model.theta_va[rs] * y_out[rs]) / tfp;
-            let f_dem = ces_demands(
-                &va_shares,
-                &va_prices,
-                &va_base,
-                model.sam.sigma_va[s],
-                va_qty,
-                p_va_raw,
-            )?;
-            labor_dem[r] += f_dem[0];
-            cap_dem[r] += f_dem[1];
+            labor_dem[r] += va_qty * va_shares[0] * (p_va_raw / w[r]).powf(model.sam.sigma_va[s]);
+            cap_dem[r] += va_qty * va_shares[1] * (p_va_raw / rk[r]).powf(model.sam.sigma_va[s]);
         }
     }
 
@@ -765,12 +851,10 @@ fn evaluate_cge_system(
         let p_reg = &p_comp[r * ns..(r + 1) * ns];
         let bc = &model.beta_c[r * ns..(r + 1) * ns];
         let bi = &model.beta_i[r * ns..(r + 1) * ns];
-        let ones = vec![1.0_f64; ns];
 
         cpi[r] = ces_unit_cost(bc, p_reg, &ones, model.sam.sigma_cons[r])?;
         // Investment is Leontief composite (sigma = 0): P_inv = sum_s beta_i[r,s] * P[r,s]
-        let inv_terms: Vec<f64> = (0..ns).map(|s| bi[s] * p_reg[s]).collect();
-        p_inv[r] = neumaier_sum(&inv_terms);
+        p_inv[r] = crate::math::neumaier_dot(bi, p_reg)?;
 
         consumption_exp[r] = (1.0 - sav_rates[r]) * y_inc[r];
         savings[r] = sav_rates[r] * y_inc[r];
@@ -789,18 +873,11 @@ fn evaluate_cge_system(
         let p_reg = &p_comp[r * ns..(r + 1) * ns];
         let bc = &model.beta_c[r * ns..(r + 1) * ns];
         let bi = &model.beta_i[r * ns..(r + 1) * ns];
-        let ones = vec![1.0_f64; ns];
 
-        let c_dem = ces_demands(
-            bc,
-            p_reg,
-            &ones,
-            model.sam.sigma_cons[r],
-            utility[r],
-            cpi[r],
-        )?;
         for s in 0..ns {
-            q_comp_tot[r * ns + s] += c_dem[s] + bi[s] * real_investment[r];
+            q_comp_tot[r * ns + s] +=
+                utility[r] * bc[s] * (cpi[r] / p_reg[s]).powf(model.sam.sigma_cons[r])
+                    + bi[s] * real_investment[r];
         }
     }
 
@@ -871,10 +948,11 @@ fn evaluate_cge_system(
                 let mut dom_dem_origin = vec![0.0_f64; nr];
                 let mut exp_dem_origin = vec![0.0_f64; nr];
 
+                let mut buyer_p = vec![0.0_f64; nr];
+                let mut base_bp = vec![0.0_f64; nr];
                 for d in 0..nr {
-                    let mut buyer_p = vec![0.0_f64; nr];
-                    let mut base_bp = vec![0.0_f64; nr];
-                    let mut imp_shares = vec![0.0_f64; nr];
+                    let start = (s * nr + d) * nr;
+                    let imp_shares = &model.arm_imp_share[start..start + nr];
                     for r in 0..nr {
                         let ti = (s * nr + r) * nr + d;
                         let p_fob = if r == d {
@@ -884,14 +962,13 @@ fn evaluate_cge_system(
                         };
                         buyer_p[r] = p_fob * bilateral_wedges[ti];
                         base_bp[r] = model.base_buyer_price[ti];
-                        imp_shares[r] = model.arm_imp_share[(s * nr + d) * nr + r];
                     }
 
                     let q_d = q_comp_tot[d * ns + s];
                     let (p_impl, _p_imp, q_bilat) = armington_nested_block(
                         d,
                         model.arm_dom_share[s * nr + d],
-                        &imp_shares,
+                        imp_shares,
                         &buyer_p,
                         &base_bp,
                         sigma_d,
@@ -943,8 +1020,8 @@ fn evaluate_cge_system(
                         let sup =
                             cet_supplies(&shares, &prices, &base, omega, y_out[r * ns + s], p_rev)?;
 
-                        // 1. CET zero-profit: P_rev - unit_cost == 0
-                        residuals[layout.yout_off + r * ns + s] = p_rev - unit_cost[r * ns + s];
+                        // 1. CET zero-profit: unit_cost - P_rev >= 0 perpendicular to output
+                        residuals[layout.yout_off + r * ns + s] = unit_cost[r * ns + s] - p_rev;
                         // 2. Domestic sales clearing
                         residuals[dom_off + r] = sup[0] - dom_dem_origin[r];
                         // 3. Export sales clearing
@@ -972,7 +1049,7 @@ fn evaluate_cge_system(
                 let mut e_vec = vec![0.0_f64; nr];
                 let mut p_vec = vec![0.0_f64; nr];
                 let mut m_vec = vec![0.0_f64; nr];
-                let mut w_mat = vec![1.0_f64; nr * nr];
+                let w_mat = &bilateral_wedges[s * nr * nr..(s + 1) * nr * nr];
 
                 for r in 0..nr {
                     c_vec[r] = unit_cost[r * ns + s];
@@ -980,12 +1057,9 @@ fn evaluate_cge_system(
                     e_vec[r] = p_vec[r] * q_comp_tot[r * ns + s];
                     m_vec[r] = x[m_off + r];
                     melitz_entry_mass[r * ns + s] = m_vec[r];
-                    for d in 0..nr {
-                        w_mat[r * nr + d] = bilateral_wedges[(s * nr + r) * nr + d];
-                    }
                 }
 
-                let m_state = mp.evaluate(&c_vec, &e_vec, &p_vec, &m_vec, &w_mat)?;
+                let m_state = mp.evaluate(&c_vec, &e_vec, &p_vec, &m_vec, w_mat)?;
 
                 for d in 0..nr {
                     residuals[layout.pcomp_off + d * ns + s] =
@@ -1113,7 +1187,7 @@ fn build_initial_guess_and_bounds(
             x0[layout.yout_off + rs] =
                 warm_start.map_or(model.base_output[rs], |sol| sol.output[rs]);
             lower[layout.pcomp_off + rs] = 1e-6;
-            lower[layout.yout_off + rs] = 1e-8;
+            lower[layout.yout_off + rs] = 0.;
         }
     }
 
@@ -1173,15 +1247,76 @@ pub fn solve_equilibrium(
             actual: shock.tfp.len(),
         });
     }
+    if shock.real_wage_floor.len() != nr
+        || shock
+            .savings_rates
+            .as_ref()
+            .is_some_and(|v| v.len() != nr || v.iter().any(|s| !(0.0..1.0).contains(s)))
+        || shock
+            .investment_shares
+            .iter()
+            .chain(&shock.carbon_price)
+            .chain(&shock.real_wage_floor)
+            .any(|&v| !v.is_finite() || v < 0.)
+        || shock
+            .labor_endow
+            .iter()
+            .chain(&shock.capital_endow)
+            .chain(&shock.tfp)
+            .any(|&v| !v.is_finite() || v <= 0.)
+        || shock.tariffs.iter().any(|&v| !v.is_finite() || v <= -1.)
+        || shock.net_foreign_income.iter().any(|v| !v.is_finite())
+    {
+        return Err(CgeError::InvalidParameter {
+            name: "policy",
+            reason: "invalid vector length, level or rate".into(),
+        });
+    }
+    let mut links = std::collections::HashSet::new();
+    for q in &shock.quotas {
+        if q.origin >= nr
+            || q.dest >= nr
+            || q.sector >= ns
+            || q.origin == q.dest
+            || !q.max_qty.is_finite()
+            || q.max_qty <= 0.
+            || !(0.0..=1.0).contains(&q.importer_rent_share)
+            || !links.insert((q.origin, q.dest, q.sector))
+        {
+            return Err(CgeError::InvalidParameter {
+                name: "quota",
+                reason: "invalid or duplicate import quota".into(),
+            });
+        }
+    }
+    if let Some(sol) = warm_start
+        && ([&sol.wage, &sol.rental, &sol.income, &sol.unemployment]
+            .iter()
+            .any(|v| v.len() != nr)
+            || [
+                &sol.composite_price,
+                &sol.output,
+                &sol.melitz_entry_mass,
+                &sol.cet_dom_price,
+                &sol.cet_exp_price,
+            ]
+            .iter()
+            .any(|v| v.len() != nr * ns))
+    {
+        return Err(CgeError::InvalidParameter {
+            name: "warm_start",
+            reason: "incompatible solution dimensions".into(),
+        });
+    }
     let inv_share_sum = neumaier_sum(&shock.investment_shares);
-    if (inv_share_sum - 1.0).abs() > 1e-6 {
+    if (inv_share_sum - 1.0).abs() > 1e-12 {
         return Err(CgeError::InvalidParameter {
             name: "investment_shares",
             reason: format!("must sum to 1.0, got {inv_share_sum:.10}"),
         });
     }
     let nfi_sum = neumaier_sum(&shock.net_foreign_income);
-    if nfi_sum.abs() > 1e-5 {
+    if nfi_sum.abs() > 1e-10 {
         return Err(CgeError::InvalidParameter {
             name: "net_foreign_income",
             reason: format!("global NFI must sum to 0.0, got {nfi_sum:.10}"),

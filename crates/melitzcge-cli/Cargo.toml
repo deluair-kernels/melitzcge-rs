@@ -12,4 +12,9 @@ name = "melitzcge"
 path = "src/main.rs"
 
 [dependencies]
-melitzcge-core = { path = "../melitzcge-core" }
+melitzcge-core = { path = "../melitzcge-core", features = ["files"] }
+serde_json = "1"
+
+[[example]]
+name = "icio"
+path = "../../benchmarks/icio.rs"

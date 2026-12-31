@@ -19,7 +19,14 @@ use crate::math::{
 /// Satisfies `phi(a, b) == 0  <=>  a >= 0, b >= 0, a * b == 0`.
 #[inline]
 pub fn fischer_burmeister(a: f64, b: f64) -> f64 {
-    a.hypot(b) - a - b
+    // Subtract the larger positive term analytically to retain a small active slack.
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    if hi > 0. && hi >= lo.abs() {
+        let ratio = lo / hi;
+        lo * (ratio / (1_f64.hypot(ratio) + 1.) - 1.)
+    } else {
+        a.hypot(b) - a - b
+    }
 }
 
 /// Clarke generalized partial derivatives `(dphi/da, dphi/db)` of the Fischer-Burmeister function.
@@ -27,7 +34,7 @@ pub fn fischer_burmeister(a: f64, b: f64) -> f64 {
 #[inline]
 pub fn fischer_burmeister_grad(a: f64, b: f64) -> (f64, f64) {
     let r = a.hypot(b);
-    if r > 1e-14 {
+    if r > 0. {
         (a / r - 1.0, b / r - 1.0)
     } else {
         // Symmetric element in unit disk shifted by (-1, -1): (1/sqrt(2) - 1, 1/sqrt(2) - 1)
@@ -132,6 +139,10 @@ pub fn eval_mcp_phi(x: &[f64], f: &[f64], lower: &[f64], upper: &[f64]) -> Resul
     for i in 0..n {
         let has_l = lower[i].is_finite();
         let has_u = upper[i].is_finite();
+        if lower[i] == upper[i] {
+            phi[i] = lower[i] - x[i];
+            continue;
+        }
         phi[i] = match (has_l, has_u) {
             (false, false) => -f[i],
             (true, false) => fischer_burmeister(x[i] - lower[i], f[i]),
@@ -155,7 +166,7 @@ pub fn assemble_clarke_jacobian(
     upper: &[f64],
 ) -> Result<Vec<f64>> {
     let n = x.len();
-    if jac_f.len() != n * n {
+    if jac_f.len() != n * n || f.len() != n || lower.len() != n || upper.len() != n {
         return Err(CgeError::DimensionMismatch {
             context: "assemble_clarke_jacobian",
             expected: n * n,
@@ -166,6 +177,10 @@ pub fn assemble_clarke_jacobian(
     for i in 0..n {
         let has_l = lower[i].is_finite();
         let has_u = upper[i].is_finite();
+        if lower[i] == upper[i] {
+            h[i * n + i] = -1.;
+            continue;
+        }
         let (da, db) = match (has_l, has_u) {
             (false, false) => (0.0, -1.0),
             (true, false) => fischer_burmeister_grad(x[i] - lower[i], f[i]),
@@ -213,15 +228,23 @@ where
 
     for j in 0..n {
         let base = x[j];
-        let mut h = eps * base.abs().max(1.0);
-        // Stay inside finite bounds if perturbation would cross them
-        if upper[j].is_finite() && base + h > upper[j] {
-            h = -h;
+        if lower[j] == upper[j] {
+            continue;
         }
-        if lower[j].is_finite() && base + h < lower[j] {
-            h = h.abs();
+        let step = eps * base.abs().max(1.);
+        let up = upper[j] - base;
+        let down = base - lower[j];
+        let h = if up >= step || up >= down {
+            step.min(up)
+        } else {
+            -step.min(down)
+        };
+        if base + h == base {
+            return Err(CgeError::InvalidParameter {
+                name: "fd_eps",
+                reason: "unrepresentable finite difference".into(),
+            });
         }
-
         if central
             && (!lower[j].is_finite() || base - h.abs() >= lower[j])
             && (!upper[j].is_finite() || base + h.abs() <= upper[j])
@@ -229,9 +252,11 @@ where
             let h_pos = h.abs();
             x_pert[j] = base + h_pos;
             let fp = eval(&x_pert)?;
+            validate_eval(n, &fp)?;
             *func_evals += 1;
             x_pert[j] = base - h_pos;
             let fm = eval(&x_pert)?;
+            validate_eval(n, &fm)?;
             *func_evals += 1;
             x_pert[j] = base;
 
@@ -242,6 +267,7 @@ where
         } else {
             x_pert[j] = base + h;
             let fp = eval(&x_pert)?;
+            validate_eval(n, &fp)?;
             *func_evals += 1;
             x_pert[j] = base;
 
@@ -274,23 +300,28 @@ where
         });
     }
     for i in 0..n {
-        if lower[i] > upper[i] {
+        if lower[i].is_nan()
+            || upper[i].is_nan()
+            || lower[i] == f64::INFINITY
+            || upper[i] == f64::NEG_INFINITY
+            || lower[i] > upper[i]
+        {
             return Err(CgeError::InvalidParameter {
                 name: "bounds",
-                reason: format!("lower[{i}] ({}) > upper[{i}] ({})", lower[i], upper[i]),
+                reason: format!("invalid bounds [{}, {}] at {i}", lower[i], upper[i]),
             });
         }
     }
 
     let eps = config.fd_eps;
     let central = config.central_diff;
-    let mut dummy_evals = 0usize;
+
     let mut eval_jac =
         |x: &[f64], f_cur: &[f64], eval_fn: &mut Eval| -> Result<(Vec<f64>, usize)> {
             let mut count = 0usize;
             let j =
                 finite_diff_jacobian(x, f_cur, lower, upper, eps, central, eval_fn, &mut count)?;
-            dummy_evals += count;
+
             Ok((j, count))
         };
 
@@ -319,10 +350,15 @@ where
         });
     }
     for i in 0..n {
-        if lower[i] > upper[i] {
+        if lower[i].is_nan()
+            || upper[i].is_nan()
+            || lower[i] == f64::INFINITY
+            || upper[i] == f64::NEG_INFINITY
+            || lower[i] > upper[i]
+        {
             return Err(CgeError::InvalidParameter {
                 name: "bounds",
-                reason: format!("lower[{i}] ({}) > upper[{i}] ({})", lower[i], upper[i]),
+                reason: format!("invalid bounds [{}, {}] at {i}", lower[i], upper[i]),
             });
         }
     }
@@ -360,43 +396,18 @@ fn solve_linear_newton_step(
         return Ok(sol);
     }
 
-    // Levenberg-Marquardt damped normal equations: (H^T H + mu I) d = H^T (-Phi)
-    let mut hth = vec![0.0_f64; n * n];
-    let mut rhs = vec![0.0_f64; n];
-    for k in 0..n {
-        let row_k = &h_mat[k * n..(k + 1) * n];
-        let rk = neg_phi[k];
-        for i in 0..n {
-            let hki = row_k[i];
-            if hki == 0.0 {
-                continue;
-            }
-            rhs[i] += hki * rk;
-            let out_row = i * n;
-            for j in 0..n {
-                hth[out_row + j] += hki * row_k[j];
-            }
-        }
-    }
+    crate::math::solve_pivoted_qr(n, h_mat, neg_phi).map(|(x, _)| x)
+}
 
-    let mut max_diag = 1.0_f64;
-    for i in 0..n {
-        max_diag = max_diag.max(hth[i * n + i].abs());
+fn validate_eval(n: usize, f: &[f64]) -> Result<()> {
+    if f.len() != n {
+        return Err(CgeError::DimensionMismatch {
+            context: "finite difference",
+            expected: n,
+            actual: f.len(),
+        });
     }
-    let mut mu = 1e-8 * max_diag;
-    for _ in 0..8 {
-        let mut reg = hth.clone();
-        for i in 0..n {
-            reg[i * n + i] += mu;
-        }
-        if let Ok(sol) = solve_dense_lu(n, &reg, &rhs) {
-            return Ok(sol);
-        }
-        mu *= 100.0;
-    }
-
-    // Final fallback: steepest descent direction -grad_psi = H^T (-Phi)
-    Ok(rhs)
+    check_finite(f, "finite difference")
 }
 
 fn solve_mcp_internal<Eval, EvalJac>(
@@ -412,7 +423,25 @@ where
     EvalJac: FnMut(&[f64], &[f64], &mut Eval) -> Result<(Vec<f64>, usize)>,
 {
     let n = x0.len();
+    if n == 0
+        || !config.tolerance.is_finite()
+        || config.tolerance <= 0.
+        || !config.fd_eps.is_finite()
+        || config.fd_eps <= 0.
+        || !(config.backtrack_beta > 0. && config.backtrack_beta < 1.)
+        || !(config.armijo_sigma > 0. && config.armijo_sigma < 1.)
+    {
+        return Err(CgeError::InvalidParameter {
+            name: "MCP configuration",
+            reason: "invalid dimension, tolerance, step or line search".into(),
+        });
+    }
     let mut x = x0.to_vec();
+    for i in 0..n {
+        if lower[i] == upper[i] {
+            x[i] = lower[i];
+        }
+    }
     if config.project_to_bounds {
         for i in 0..n {
             if lower[i].is_finite() && x[i] < lower[i] {
@@ -454,6 +483,7 @@ where
         let (jac_f, j_evals) = eval_jac(&x, &f_val, eval)?;
         func_evals += j_evals;
 
+        check_finite(&jac_f, "Jacobian")?;
         let h_mat = assemble_clarke_jacobian(&x, &f_val, &jac_f, lower, upper)?;
 
         // Merit gradient: grad_psi = H^T Phi
@@ -512,27 +542,27 @@ where
                 x_trial[i] = xi;
             }
 
-            if let Ok(f_try) = eval(&x_trial) {
-                func_evals += 1;
-                if check_finite(&f_try, "mcp_line_search").is_ok() {
-                    let phi_try = eval_mcp_phi(&x_trial, &f_try, lower, upper)?;
-                    let m_try = 0.5 * norm2(&phi_try).powi(2);
+            func_evals += 1;
+            if let Ok(f_try) = eval(&x_trial)
+                && check_finite(&f_try, "mcp_line_search").is_ok()
+            {
+                let phi_try = eval_mcp_phi(&x_trial, &f_try, lower, upper)?;
+                let m_try = 0.5 * norm2(&phi_try).powi(2);
 
-                    if m_try < best_merit {
-                        best_merit = m_try;
-                        best_state = Some((x_trial.clone(), f_try.clone(), phi_try.clone(), m_try));
-                    }
+                if m_try < best_merit {
+                    best_merit = m_try;
+                    best_state = Some((x_trial.clone(), f_try.clone(), phi_try.clone(), m_try));
+                }
 
-                    if m_try <= ref_merit + config.armijo_sigma * alpha * slope
-                        || norm_inf(&phi_try) <= config.tolerance
-                    {
-                        x = x_trial;
-                        f_val = f_try;
-                        phi = phi_try;
-                        merit = m_try;
-                        accepted = true;
-                        break;
-                    }
+                if m_try <= ref_merit + config.armijo_sigma * alpha * slope
+                    || norm_inf(&phi_try) <= config.tolerance
+                {
+                    x = x_trial;
+                    f_val = f_try;
+                    phi = phi_try;
+                    merit = m_try;
+                    accepted = true;
+                    break;
                 }
             }
             alpha *= config.backtrack_beta;

@@ -11,3 +11,9 @@ benchmarks/*.o
 .run.log
 .runner.sh
 .status
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta
+target/

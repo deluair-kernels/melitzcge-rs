@@ -109,8 +109,8 @@ impl MelitzSectorParams {
             return Err(CgeError::InvalidParameter {
                 name: "pareto_k",
                 reason: format!(
-                    "Pareto shape k ({pareto_k}) must strictly exceed sigma - 1 ({:.4})",
-                    sigma - 1.0
+                    "Pareto shape k ({pareto_k}) must strictly exceed sigma - 1 + 0.05 ({:.4})",
+                    sigma - 1.0 + 0.05
                 ),
             });
         }
@@ -123,6 +123,11 @@ impl MelitzSectorParams {
             });
         }
 
+        if base_wedges.iter().any(|&w| !w.is_finite() || w <= 0.) {
+            return Err(CgeError::CalibrationError {
+                message: "invalid buyer price".into(),
+            });
+        }
         let min_prod = vec![1.0_f64; n_regions];
         let base_entry_mass = vec![1.0_f64; n_regions];
         let base_composite_prices = vec![1.0_f64; n_regions];
@@ -246,6 +251,18 @@ impl MelitzSectorParams {
             });
         }
 
+        if entry_mass.iter().any(|&m| !m.is_finite() || m < 0.)
+            || dest_expenditure
+                .iter()
+                .chain(dest_price_index)
+                .chain(wedges)
+                .any(|&v| !v.is_finite() || v <= 0.)
+        {
+            return Err(CgeError::InvalidParameter {
+                name: "melitz_inputs",
+                reason: "invalid expenditure, price, wedge or mass".into(),
+            });
+        }
         let sigma = self.sigma;
         let k = self.pareto_k;
         let markup = self.markup();
@@ -266,6 +283,8 @@ impl MelitzSectorParams {
         let mut free_entry_residual = vec![0.0_f64; nr];
         let mut total_input_demand = vec![0.0_f64; nr];
 
+        let mut expected_profit_terms = Vec::with_capacity(nr);
+        let mut input_cost_terms = Vec::with_capacity(nr + 1);
         for r in 0..nr {
             let c_r = origin_cost[r];
             let m_r = entry_mass[r];
@@ -277,8 +296,8 @@ impl MelitzSectorParams {
                 });
             }
 
-            let mut expected_profit_terms = Vec::with_capacity(nr);
-            let mut input_cost_terms = Vec::with_capacity(nr + 1);
+            expected_profit_terms.clear();
+            input_cost_terms.clear();
 
             for d in 0..nr {
                 let idx = r * nr + d;
